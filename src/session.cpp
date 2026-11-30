@@ -59,7 +59,11 @@ Json snapshot(const SessionData& data) {
     Json entry = {{"path", encodePath(doc.path)}, {"cursor", tab.cursor}, {"anchor", tab.anchor},
                   {"scrollX", tab.scrollX}, {"scrollY", tab.scrollY},
                   {"language", static_cast<int>(opts.language)}, {"autoIndent", opts.autoIndent},
-                  {"spaces", opts.spaces}, {"tabWidth", opts.tabWidth}, {"indentWidth", opts.indentWidth}};
+                  {"spaces", opts.spaces}, {"tabWidth", opts.tabWidth}, {"indentWidth", opts.indentWidth},
+                  {"untitled", tab.untitled}};
+    if (!tab.name.empty()) {
+      entry["name"] = tab.name;
+    }
     if (tab.dirty()) {
       entry["draft"] = doc.text;
       entry["savedText"] = tab.savedText;
@@ -118,6 +122,8 @@ std::optional<TabState> readTab(const Json& entry) {
   tab.anchor = std::min(doc.text.size(), entry.value("anchor", tab.cursor));
   tab.scrollX = std::clamp(entry.value("scrollX", 0.0F), 0.0F, 10'000'000.0F);
   tab.scrollY = std::clamp(entry.value("scrollY", 0.0F), 0.0F, 10'000'000.0F);
+  tab.untitled = entry.value("untitled", std::size_t{});
+  tab.name = entry.value("name", std::string{});
   return tab;
 }
 } // namespace

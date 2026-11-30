@@ -307,7 +307,7 @@ void Editor::updatePanel() {
     m_encoding->setSelectedIndexSilently(doc.bom ? 1 : 0);
     const auto ending = std::ranges::find(endings, std::string_view(doc.lineEnding));
     m_endings->setSelectedIndexSilently(ending == endings.end() ? 0 : ending - endings.begin());
-    m_fileInfo->setText(doc.path.empty() ? "Untitled\nDraft" : filenameDisplay(doc.path));
+    m_fileInfo->setText(doc.path.empty() ? displayName(state) + "\nDraft" : filenameDisplay(doc.path));
     m_autoIndent->setCheckedImmediate(opts.autoIndent);
     m_indentCharacter->setSelectedIndexSilently(opts.spaces ? 0 : 1);
     if (m_tabWidth->value() != opts.tabWidth) {

@@ -172,9 +172,15 @@ void Editor::chooseFile(bool saveAs) {
   if (saveAs) {
     const auto& document = tab().state.document;
     const auto folder = document.path.parent_path();
-    const std::unique_ptr<char, decltype(&g_free)> name(
-        document.path.empty() ? g_strdup("Untitled.txt") : g_filename_display_basename(document.path.c_str()),
-        g_free);
+    std::string suggested = displayName(tab().state);
+    if (document.path.empty()) {
+      // Turn a tab name such as "todo" into "todo.txt"; keep an extension the user typed.
+      std::ranges::replace(suggested, '/', '-');
+      if (suggested.find('.') == std::string::npos) {
+        suggested += ".txt";
+      }
+    }
+    const std::unique_ptr<char, decltype(&g_free)> name(g_strdup(suggested.c_str()), g_free);
     xdp_portal_save_file(m_portal, nullptr, "Save Text File", name.get(), folder.empty() ? nullptr : folder.c_str(),
                          nullptr, nullptr, nullptr, nullptr, XDP_SAVE_FILE_FLAG_NONE, m_chooser, finished, selection);
   } else {

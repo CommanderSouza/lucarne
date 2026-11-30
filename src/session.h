@@ -39,6 +39,11 @@ struct TabState {
   std::size_t anchor = 0;
   float scrollX = 0;
   float scrollY = 0;
+  // Number in the placeholder name of a document with no path, such as "Untitled 2". New tabs
+  // take the lowest number that no open tab is showing.
+  std::size_t untitled = 0;
+  // Name the user gave an unsaved tab, such as "todo". Empty means the placeholder is shown.
+  std::string name;
 
   bool dirty() const { return document.bom != savedBom || document.text != savedText; }
 };

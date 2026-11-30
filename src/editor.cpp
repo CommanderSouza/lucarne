@@ -46,7 +46,7 @@ Editor::Editor(WaylandConnection& connection, RenderContext& renderer, TextInput
   m_surface.setConfigureCallback([this](std::uint32_t, std::uint32_t) { m_surface.requestLayout(); });
   m_surface.setCloseRequestCallback([this] { activate(Action::Quit); });
   if (!m_surface.initialize(nullptr, {.width = 860, .height = 620, .minWidth = 420, .minHeight = 270,
-                                      .title = "Untitled — Lucarne", .appId = LUCARNE_APP_ID})) {
+                                      .title = tabTitle(tab()) + " — Lucarne", .appId = LUCARNE_APP_ID})) {
     throw std::runtime_error("could not create the Wayland window");
   }
   m_dispatcher.setSceneRoot(m_root.get());
@@ -143,6 +143,7 @@ void Editor::buildScene() {
   menu->setMenuWidth(menuWidth);
   menu->setEntries({
       {.id = static_cast<int>(Action::New), .label = "New Tab", .glyph = "file-plus", .shortcut = "Ctrl+T"},
+      {.id = static_cast<int>(Action::Rename), .label = "Rename Tab", .glyph = "pencil", .shortcut = "F2"},
       {.id = static_cast<int>(Action::Open), .label = "Open…", .glyph = "folder-open", .shortcut = "Ctrl+O"},
       {.id = static_cast<int>(Action::Save), .label = "Save", .glyph = "device-floppy", .shortcut = "Ctrl+S"},
       {.id = static_cast<int>(Action::SaveAs), .label = "Save As…", .shortcut = "Ctrl+Shift+S"},
@@ -305,6 +306,11 @@ void Editor::key(const KeyboardEvent& event) {
     m_dispatcher.cancelPointerCapture();
     return;
   }
+  if (m_renaming && event.sym == XKB_KEY_Escape) {
+    finishRename(false);
+    focusEditor();
+    return;
+  }
   if (m_dialogShade->visible()) {
     if (event.sym == XKB_KEY_Escape) {
       dismissDialog();
@@ -347,6 +353,10 @@ void Editor::key(const KeyboardEvent& event) {
     }
     if (event.modifiers == (KeyMod::Ctrl | KeyMod::Shift) && (shortcut == XKB_KEY_s || shortcut == XKB_KEY_o)) {
       activate(shortcut == XKB_KEY_s ? Action::SaveAs : Action::Recents);
+      return;
+    }
+    if (event.sym == XKB_KEY_F2 && !event.modifiers) {
+      activate(Action::Rename);
       return;
     }
     if (event.sym == XKB_KEY_F3 && m_searchBar->visible()) {
@@ -528,6 +538,7 @@ void Editor::runAction(Action action) {
   case Action::Recents: setPanel(m_panel == Panel::Recents ? Panel::None : Panel::Recents); break;
   case Action::Find: setSearch(true); break;
   case Action::Replace: setSearch(true, true); break;
+  case Action::Rename: beginRename(&tab()); break;
   }
 }
 

@@ -43,7 +43,7 @@ int main() {
     auto document = std::move(*loaded);
     document.text += "Unsaved";
     SessionData latest;
-    latest.tabs.resize(2);
+    latest.tabs.resize(3);
     latest.tabs[0].document = std::move(document);
     latest.tabs[0].savedText = saved;
     latest.tabs[0].options.tabWidth = 8;
@@ -51,6 +51,10 @@ int main() {
     latest.tabs[0].anchor = 1;
     latest.tabs[0].scrollY = 15;
     latest.tabs[1].document.text = "Café — draft";
+    latest.tabs[1].name = "todo";
+    latest.tabs[1].untitled = 1;
+    latest.tabs[2].name = "draft";
+    latest.tabs[2].untitled = 2;
     latest.recent.push_back(path);
     latest.view.wrap = false;
     latest.view.font = "DejaVu Sans Mono";
@@ -67,7 +71,7 @@ int main() {
             "Session containing drafts is not private");
     std::ofstream(path, std::ios::binary) << "External edit";
     const auto restored = SessionStore().load();
-    require(restored.tabs.size() == 2 && restored.selected == 1, "Tab order or selection was lost");
+    require(restored.tabs.size() == 3 && restored.selected == 1, "Tab order or selection was lost");
     const auto& named = restored.tabs[0];
     require(named.dirty() && named.document.text == saved + "Unsaved" && named.document.lineEnding == "\r\n",
             "Named draft or line endings were lost");
@@ -75,6 +79,9 @@ int main() {
             "Caret, viewport, or document options were lost");
     require(restored.tabs[1].dirty() && restored.tabs[1].document.text == "Café — draft"
             && restored.tabs[1].document.path.empty(), "Untitled draft was lost");
+    require(restored.tabs[1].name == "todo" && restored.tabs[1].untitled == 1, "Tab name was lost");
+    require(!restored.tabs[2].dirty() && restored.tabs[2].document.text.empty() && restored.tabs[2].name == "draft",
+            "Empty named tab was lost");
     require(!restored.view.wrap && restored.view.font == latest.view.font && restored.recent == latest.recent,
             "View preferences or recent files were lost");
     require(!saveDocument(path, named.document.text, false, path, named.document.version, {}),

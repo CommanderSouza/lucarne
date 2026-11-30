@@ -50,6 +50,20 @@ void Editor::buildTabs() {
   ghost->setHitTestVisible(false);
   ghost->setZIndex(1);
   header->addChild(std::move(ghost));
+  // Inline field shown over a tab while it is being renamed.
+  auto rename = std::make_unique<Input>();
+  m_rename = rename.get();
+  rename->setControlHeight(tabHeight);
+  rename->setFontSize(Style::fontSizeCaption);
+  rename->setPlaceholder("Tab name");
+  rename->setVisible(false);
+  rename->setZIndex(3);
+  rename->setOnSubmit([this](const std::string&) {
+    finishRename(true);
+    focusEditor();
+  });
+  rename->setOnFocusLoss([this] { finishRename(true); });
+  header->addChild(std::move(rename));
   m_root->addChild(std::move(header));
 }
 
@@ -105,6 +119,17 @@ void Editor::layoutTabs(float width) {
     m_tabDropMarker->arrange(renderer, {markerX - 1.5F, 0, 3.0F, height});
     const float ghostX = std::clamp(m_tabDrag->x - m_tabDrag->gripX, 0.0F, std::max(0.0F, width - tabWidth));
     m_tabGhost->arrange(renderer, {ghostX, edge + 3.0F, tabWidth, tabHeight});
+  }
+  if (m_renaming) {
+    const auto index = static_cast<std::size_t>(
+        std::ranges::find_if(m_tabs, [this](const auto& item) { return item.get() == m_renaming; }) - m_tabs.begin());
+    const bool show = index >= m_tabOffset && index < m_tabOffset + m_visibleTabs;
+    m_rename->setVisible(show);
+    if (show) {
+      // Cover the label but leave the close button usable.
+      m_rename->arrange(renderer, {x + static_cast<float>(index - m_tabOffset) * tabPitch, edge,
+                                   tabWidth - tabHeight, tabHeight});
+    }
   }
 }
 
@@ -202,14 +227,81 @@ void Editor::finishTabDrag(float x, float y, bool insideTab) {
   queueSession();
 }
 
-std::string Editor::tabTitle(const Tab& tab) const {
-  std::string title = "Untitled";
-  if (!tab.state.document.path.empty()) {
-    const std::unique_ptr<char, decltype(&g_free)> name(
-        g_filename_display_basename(tab.state.document.path.c_str()), g_free);
-    title = name.get();
+std::string Editor::displayName(const TabState& state) {
+  if (state.document.path.empty()) {
+    return state.name.empty() ? std::format("Untitled {}", std::max<std::size_t>(1, state.untitled)) : state.name;
   }
+  const std::unique_ptr<char, decltype(&g_free)> name(
+      g_filename_display_basename(state.document.path.c_str()), g_free);
+  return name.get();
+}
+
+std::string Editor::tabTitle(const Tab& tab) const {
+  const auto title = displayName(tab.state);
   return tab.state.dirty() ? "●  " + title : title;
+}
+
+std::size_t Editor::freeUntitled(const Tab* except) const {
+  for (std::size_t number = 1;; ++number) {
+    const auto name = std::format("Untitled {}", number);
+    if (std::ranges::none_of(m_tabs, [&](const auto& item) {
+          return item.get() != except && displayName(item->state) == name;
+        })) {
+      return number;
+    }
+  }
+}
+
+void Editor::beginRename(Tab* tab) {
+  if (!m_sessionReady || m_working || m_chooser || m_dialogShade->visible()) {
+    return;
+  }
+  if (!tab->state.document.path.empty()) {
+    setStatus("Saved files are named after the file. Use Save As to rename.");
+    return;
+  }
+  const auto position = std::ranges::find_if(m_tabs, [tab](const auto& item) { return item.get() == tab; });
+  if (position == m_tabs.end()) {
+    return;
+  }
+  if (tab != &this->tab()) {
+    selectTab(static_cast<std::size_t>(position - m_tabs.begin()));
+  }
+  m_renaming = tab;
+  m_rename->setValue(displayName(tab->state));
+  m_rename->setVisible(true);
+  m_surface.requestLayout();
+  m_dispatcher.setFocus(m_rename->inputArea());
+  m_rename->selectAll();
+}
+
+void Editor::finishRename(bool keep) {
+  auto* tab = std::exchange(m_renaming, nullptr);
+  if (!tab) {
+    return;
+  }
+  m_rename->setVisible(false);
+  if (keep) {
+    const std::unique_ptr<char, decltype(&g_free)> stripped(g_strstrip(g_strdup(m_rename->value().c_str())), g_free);
+    const std::string name = stripped.get();
+    if (name.empty()) {
+      // An empty name goes back to the "Untitled N" placeholder.
+      if (!tab->state.name.empty()) {
+        tab->state.name.clear();
+        tab->state.untitled = freeUntitled(tab);
+        queueSession();
+      }
+    } else if (name != displayName(tab->state)) {
+      tab->state.name = name;
+      queueSession();
+    }
+  }
+  refreshTab(*tab);
+  if (tab == &this->tab()) {
+    sync();
+    updatePanel();
+  }
+  m_surface.requestLayout();
 }
 
 void Editor::refreshTab(Tab& tab) {
@@ -224,6 +316,13 @@ void Editor::addTab(TabState state) {
   auto next = std::make_unique<Tab>();
   auto* tab = next.get();
   tab->state = std::move(state);
+  if (tab->state.document.path.empty() && tab->state.name.empty()) {
+    const auto title = displayName(tab->state);
+    if (tab->state.untitled == 0
+        || std::ranges::any_of(m_tabs, [&](const auto& item) { return displayName(item->state) == title; })) {
+      tab->state.untitled = freeUntitled(nullptr);
+    }
+  }
   auto box = ui::box({.out = &tab->labelBox, .styleRadius = Style::radiusMd});
   box->addChild(ui::inputArea({
       .out = &tab->select, .acceptedButtons = InputArea::buttonMask(BTN_LEFT),
@@ -235,7 +334,18 @@ void Editor::addTab(TabState state) {
         if (event.pressed && m_sessionReady && !m_working && !m_chooser) {
           m_tabDrag = TabDrag{tab, event.sceneX, event.sceneY, event.localX, event.sceneX, event.sceneY};
         } else if (!event.pressed && m_tabDrag && m_tabDrag->source == tab) {
-          finishTabDrag(event.sceneX, event.sceneY, tab->select->containsScenePoint(event.sceneX, event.sceneY));
+          const bool inside = tab->select->containsScenePoint(event.sceneX, event.sceneY);
+          const bool click = inside && !m_tabDrag->moving;
+          finishTabDrag(event.sceneX, event.sceneY, inside);
+          if (!click) {
+            m_lastTabClick = nullptr;
+          } else if (m_lastTabClick == tab && event.time - m_lastTabClickTime < 400) {
+            m_lastTabClick = nullptr;
+            beginRename(tab);
+          } else {
+            m_lastTabClick = tab;
+            m_lastTabClickTime = event.time;
+          }
         }
       },
       .configure = [this](InputArea& area) { area.setOnCancel([this] { cancelTabDrag(); }); }}));
@@ -356,6 +466,9 @@ void Editor::removeTab(std::size_t index) {
   m_tabClip->removeChild(m_tabs[index]->labelBox);
   m_editorLayer->removeChild(m_tabs[index]->input);
   m_editor = nullptr;
+  if (m_lastTabClick == m_tabs[index].get()) {
+    m_lastTabClick = nullptr;
+  }
   m_tabs.erase(m_tabs.begin() + index);
   if (m_tabs.empty()) {
     addTab();

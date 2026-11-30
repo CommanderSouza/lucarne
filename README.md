@@ -95,7 +95,7 @@ LUCARNE_USE_LUCIOLE_PALETTE=1 ./build/lucarne
 From the project root, create the local source archive and run `makepkg`:
 
 ```sh
-tar -czf packaging/arch/lucarne-0.2.1.tar.gz --transform='s,^,lucarne-0.2.1/,' \
+tar -czf packaging/arch/lucarne-0.2.2.tar.gz --transform='s,^,lucarne-0.2.2/,' \
   meson.build src assets subprojects/luciole.wrap subprojects/packagefiles tests LICENSE README.md
 makepkg -D packaging/arch
 ```

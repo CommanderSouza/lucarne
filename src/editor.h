@@ -40,7 +40,7 @@ public:
   void openPaths(std::vector<std::filesystem::path> paths);
 
 private:
-  enum class Action { New, Open, Save, SaveAs, Undo, Redo, Close, Quit, Info, Preferences, Recents, Find, Replace };
+  enum class Action { New, Open, Save, SaveAs, Undo, Redo, Close, Quit, Info, Preferences, Recents, Find, Replace, Rename };
   enum class Panel { None, Info, Preferences, Recents };
   struct Tab {
     TabState state;
@@ -117,6 +117,11 @@ private:
   const Tab& tab() const { return *m_tabs[m_selected]; }
   bool dirty() const { return tab().state.dirty(); }
   std::string tabTitle(const Tab& tab) const;
+  static std::string displayName(const TabState& state);
+  std::size_t freeUntitled(const Tab* except) const;
+  void beginRename(Tab* tab);
+  void finishRename(bool keep);
+  void layoutRename();
 
   WaylandConnection& m_connection;
   ToplevelSurface m_surface;
@@ -163,6 +168,10 @@ private:
   std::optional<TabDrag> m_tabDrag;
   Timer m_tabDragScroll;
   std::vector<std::filesystem::path> m_recent;
+  Input* m_rename = nullptr;
+  Tab* m_renaming = nullptr;
+  Tab* m_lastTabClick = nullptr;
+  std::uint32_t m_lastTabClickTime = 0;
   ViewOptions m_view;
   std::shared_ptr<SessionStore> m_session = std::make_shared<SessionStore>();
   Timer m_sessionTimer;
