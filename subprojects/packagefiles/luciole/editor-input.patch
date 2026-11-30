@@ -1,0 +1,208 @@
+--- a/lib/ui/controls/input.h
++++ b/lib/ui/controls/input.h
+@@ -37,4 +37,7 @@
+   void setValue(std::string_view value);
+   void setPlaceholder(std::string_view placeholder);
+   void setFontSize(float size);
++  void setFontFamily(std::string family);
++  void setLineEnding(std::string ending) { m_lineEnding = std::move(ending); }
++  void setAcceptTab(bool enabled) { m_acceptTab = enabled; }
+   void setControlHeight(float height);
+@@ -220,4 +223,6 @@
+   GlyphNode* m_clearButtonGlyph = nullptr;
+ 
+   std::string m_value;
++  std::string m_lineEnding = "\n";
++  bool m_acceptTab = false;
+   std::string m_placeholder;
+--- a/lib/ui/controls/input.cpp
++++ b/lib/ui/controls/input.cpp
+@@ -471,6 +471,11 @@
+   markTextContentChanged();
+ }
+ 
++void Input::setFontFamily(std::string family) {
++  m_label->setFontFamily(std::move(family));
++  markTextContentChanged();
++}
++
+ void Input::setControlHeight(float height) {
+   const float next = std::max(1.0F, height);
+   if (m_controlHeight == next) {
+@@ -1581,8 +1586,8 @@
+       if (hasSelection()) {
+         deleteSelection();
+       }
+-      m_value.insert(m_cursorPos, 1, '\n');
+-      ++m_cursorPos;
++      m_value.insert(m_cursorPos, m_lineEnding);
++      m_cursorPos += m_lineEnding.size();
+       m_selectionAnchor = m_cursorPos;
+       changed = true;
+       noteTypingEditEnd();
+@@ -1629,5 +1634,14 @@
+       return;
+     }
++  } else if (m_multiline && m_acceptTab && sym == XKB_KEY_Tab && modifiers == 0 && !preedit) {
++    pushUndoSnapshot(hasSelection() ? EditCoalesceKind::Discrete : EditCoalesceKind::Typing);
++    if (hasSelection()) {
++      deleteSelection();
++    }
++    m_value.insert(m_cursorPos++, 1, '\t');
++    m_selectionAnchor = m_cursorPos;
++    changed = true;
++    noteTypingEditEnd();
+   } else if (utf32 >= 0x20U && utf32 != 0x7FU) {
+     // Printable character (skip DEL = 0x7F)
+     if (preedit) {
+@@ -2677,7 +2691,7 @@
+   // (one past the line's last char start) rather than before the last char.
+   if (best == lineLast && lineLast + 1 < m_stopRect.size() && localX > m_stopRect[lineLast].x) {
+     const std::size_t byte = m_stopByte[lineLast];
+-    if (byte < m_value.size() && m_value[byte] != '\n') {
++    if (byte < m_value.size() && m_value[byte] != '\n' && m_value[byte] != '\r') {
+       return m_stopByte[lineLast + 1];
+     }
+   }
+@@ -2704,7 +2718,7 @@
+     ++idx;
+   }
+   const std::size_t byte = m_stopByte[idx];
+-  if (byte >= m_value.size() || m_value[byte] == '\n') {
++  if (byte >= m_value.size() || m_value[byte] == '\n' || m_value[byte] == '\r') {
+     // End-of-text stop, or the caret slot just before the newline: already the
+     // visual end of this line.
+     return byte;
+@@ -2890,6 +2904,9 @@
+   if (pos >= s.size()) {
+     return s.size();
+   }
++  if (s[pos] == '\r' && pos + 1 < s.size() && s[pos + 1] == '\n') {
++    return pos + 2;
++  }
+   ++pos;
+   while (pos < s.size() && (static_cast<unsigned char>(s[pos]) & 0xC0U) == 0x80U) {
+     ++pos;
+@@ -2902,6 +2919,9 @@
+   if (pos == 0) {
+     return 0;
+   }
++  if (pos >= 2 && s[pos - 2] == '\r' && s[pos - 1] == '\n') {
++    return pos - 2;
++  }
+   --pos;
+   while (pos > 0 && (static_cast<unsigned char>(s[pos]) & 0xC0U) == 0x80U) {
+     --pos;
+--- a/lib/wayland/toplevel_surface.h
++++ b/lib/wayland/toplevel_surface.h
+@@ -31,6 +31,7 @@
+   bool initialize(wl_output* output, const ToplevelSurfaceConfig& config);
+ 
+   void setClosedCallback(std::function<void()> callback);
++  void setCloseRequestCallback(std::function<void()> callback) { m_closeRequest = std::move(callback); }
+   void setMinSize(std::uint32_t minWidth, std::uint32_t minHeight);
+   void beginMove(std::uint32_t serial);
+   void beginResize(std::uint32_t serial, std::uint32_t edges);
+@@ -72,6 +73,7 @@
+   xdg_surface* m_xdgSurface = nullptr;
+   xdg_toplevel* m_toplevel = nullptr;
+   std::function<void()> m_closedCallback;
++  std::function<void()> m_closeRequest;
+   std::function<void(xdg_toplevel*)> m_roleCreatedCallback;
+   std::function<void()> m_roleDestroyingCallback;
+   std::shared_ptr<bool> m_alive = std::make_shared<bool>(true);
+--- a/lib/wayland/toplevel_surface.cpp
++++ b/lib/wayland/toplevel_surface.cpp
+@@ -242,7 +242,11 @@
+ 
+ void ToplevelSurface::handleToplevelClose(void* data, xdg_toplevel* /*toplevel*/) {
+   auto* self = static_cast<ToplevelSurface*>(data);
+-  self->close();
++  if (const auto request = self->m_closeRequest) {
++    request();
++  } else {
++    self->close();
++  }
+ }
+ 
+ void ToplevelSurface::handleToplevelConfigureBounds(
+--- a/lib/render/text/cairo_text_renderer.cpp
++++ b/lib/render/text/cairo_text_renderer.cpp
+@@ -663,22 +663,61 @@
+   PangoLayout* layout = buildLayout(contentScale, text, fontSize, font, maxWidth * contentScale, 0, TextAlign::Start);
+   const float invScale = 1.0F / contentScale;
+   const float pscale = 1.0F / static_cast<float>(PANGO_SCALE);
+-  for (const std::size_t offset : byteOffsets) {
+-    const std::size_t clampedOffset = std::min(offset, text.size());
+-    const int index = clampedOffset > static_cast<std::size_t>(std::numeric_limits<int>::max())
+-        ? std::numeric_limits<int>::max()
+-        : static_cast<int>(clampedOffset);
+-    PangoRectangle strong{};
+-    PangoRectangle weak{};
+-    pango_layout_get_cursor_pos(layout, index, &strong, &weak);
+-    outStops.push_back(
+-        TextCursorStop{
+-            static_cast<float>(strong.x) * pscale * invScale,
+-            static_cast<float>(strong.y) * pscale * invScale,
+-            static_cast<float>(strong.height) * pscale * invScale,
+-        }
+-    );
+-  }
++  // Input supplies increasing byte offsets. Walk the visual lines once instead of
++  // making Pango search from the first line for each individual cursor stop.
++  auto* iter = pango_layout_get_iter(layout);
++  std::size_t offsetIndex = 0;
++  do {
++    auto* line = pango_layout_iter_get_line_readonly(iter);
++    const int end = line->start_index + line->length;
++    PangoRectangle logical{};
++    pango_layout_iter_get_line_extents(iter, nullptr, &logical);
++    const bool hasNext = pango_layout_iter_next_line(iter);
++    const auto nextStart = hasNext ? pango_layout_iter_get_line_readonly(iter)->start_index
++                                   : static_cast<int>(text.size()) + 1;
++    // Bidirectional lines still use Pango's strong caret at run boundaries.
++    bool bidi = pango_layout_line_get_resolved_direction(line) == PANGO_DIRECTION_RTL;
++    for (auto* item = line->runs; item; item = item->next) {
++      const auto* run = static_cast<const PangoLayoutRun*>(item->data);
++      bidi |= (run->item->analysis.level & 1) != 0;
++    }
++    auto* runNode = line->runs;
++    int runX = 0;
++    while (offsetIndex < byteOffsets.size()) {
++      const auto index = static_cast<int>(std::min(byteOffsets[offsetIndex], text.size()));
++      if (index >= nextStart) {
++        break;
++      }
++      PangoRectangle cursor = logical;
++      if (bidi) {
++        pango_layout_get_cursor_pos(layout, index, &cursor, nullptr);
++      } else {
++        const int lineIndex = std::min(index, end);
++        while (runNode) {
++          auto* run = static_cast<PangoLayoutRun*>(runNode->data);
++          const auto& item = *run->item;
++          if (lineIndex < item.offset + item.length) {
++            int x = 0;
++            pango_glyph_string_index_to_x(run->glyphs, text.data() + item.offset, item.length,
++                                          &run->item->analysis, lineIndex - item.offset, FALSE, &x);
++            cursor.x += x;
++            break;
++          }
++          runX += pango_glyph_string_get_width(run->glyphs);
++          runNode = runNode->next;
++        }
++        cursor.x += runX;
++      }
++      outStops.push_back({static_cast<float>(cursor.x) * pscale * invScale,
++                          static_cast<float>(cursor.y) * pscale * invScale,
++                          static_cast<float>(cursor.height) * pscale * invScale});
++      ++offsetIndex;
++    }
++    if (!hasNext) {
++      break;
++    }
++  } while (offsetIndex < byteOffsets.size());
++  pango_layout_iter_free(iter);
+ 
+   g_object_unref(layout);
+ }

@@ -1,0 +1,534 @@
+#include "editor.h"
+
+#include "core/input/key_modifiers.h"
+#include "core/input/key_symbols.h"
+#include "lucarne_config.h"
+#include "core/deferred_call.h"
+#include "text_tools.h"
+#include "ui/builders.h"
+#include "ui/controls/context_menu.h"
+#include "ui/controls/input.h"
+#include "ui/controls/scroll_view.h"
+#include "ui/controls/select_dropdown_popup.h"
+#include "wayland/wayland_connection.h"
+
+#include <algorithm>
+#include <format>
+#include <linux/input-event-codes.h>
+#include <stdexcept>
+#include <xkbcommon/xkbcommon.h>
+
+namespace lucarne {
+namespace {
+constexpr float headerHeight = Style::controlHeightSm + 2 * Style::spaceSm;
+constexpr float menuWidth = 226.0F;
+
+std::unique_ptr<Button> toolbarButton(Button** out, std::string glyph, std::string text,
+                                      std::function<void()> click) {
+  return ui::button({.out = out, .text = std::move(text), .glyph = std::move(glyph), .glyphSize = Style::baseGlyphSize,
+                     .controlHeight = Style::controlHeightSm, .variant = ButtonVariant::Ghost,
+                     .minWidth = Style::controlHeightSm, .onClick = std::move(click)});
+}
+} // namespace
+
+Editor::Editor(WaylandConnection& connection, RenderContext& renderer, TextInputService& textInput,
+               std::vector<std::filesystem::path> initialFiles)
+    : m_connection(connection), m_surface(connection),
+      m_dropdown(std::make_unique<SelectDropdownPopup>(connection, renderer)) {
+  buildScene();
+  m_root->setPopupContext(m_dropdown.get());
+  addTab();
+  m_surface.setDebugName("lucarne");
+  m_surface.setRenderContext(&renderer);
+  m_surface.setAnimationManager(&m_animations);
+  m_surface.setSceneRoot(m_root.get());
+  m_surface.setPrepareFrameCallback([this](bool, bool) { layout(); });
+  m_surface.setConfigureCallback([this](std::uint32_t, std::uint32_t) { m_surface.requestLayout(); });
+  m_surface.setCloseRequestCallback([this] { activate(Action::Quit); });
+  if (!m_surface.initialize(nullptr, {.width = 860, .height = 620, .minWidth = 420, .minHeight = 270,
+                                      .title = "Untitled — Lucarne", .appId = LUCARNE_APP_ID})) {
+    throw std::runtime_error("could not create the Wayland window");
+  }
+  m_dispatcher.setSceneRoot(m_root.get());
+  m_dispatcher.setTextInputContext(m_surface.wlSurface(), &textInput);
+  m_dispatcher.setCursorShapeCallback([this](std::uint32_t serial, std::uint32_t shape) {
+    m_connection.setCursorShape(serial, shape);
+  });
+  m_paletteChanged = paletteChanged().connect([this] {
+    for (const auto& tab : m_tabs) {
+      tab->input->refreshHighlight();
+    }
+    m_surface.requestLayout();
+  });
+  connection.setPointerEventCallback([this](const PointerEvent& event) { pointer(event); });
+  connection.setKeyboardEventCallback([this](const KeyboardEvent& event) { key(event); });
+  connection.setKeyboardFocusCallback([this](wl_surface* surface, bool entered) {
+    if (surface != m_surface.wlSurface()) {
+      return;
+    }
+    if (!entered) {
+      m_dispatcher.setFocus(nullptr);
+    } else if (!m_dialogShade->visible() && !m_menuFrame->visible()) {
+      focusEditor();
+    }
+  });
+  sync();
+  openPaths(std::move(initialFiles));
+  restoreSession();
+}
+
+Editor::~Editor() {
+  cancelTabDrag();
+  m_dropdown->closeSelectDropdown();
+  m_sessionTimer.stop();
+  if (m_sessionReady) {
+    persistSession();
+  }
+  m_lifetime.reset();
+  if (m_chooser) {
+    g_cancellable_cancel(m_chooser);
+    g_clear_object(&m_chooser);
+  }
+  g_clear_object(&m_portal);
+  m_connection.setPointerEventCallback({});
+  m_connection.setKeyboardEventCallback({});
+  m_connection.setKeyboardFocusCallback({});
+  m_dispatcher.setSceneRoot(nullptr);
+  m_dispatcher.setTextInputContext(nullptr, nullptr);
+  m_surface.setSceneRoot(nullptr);
+}
+
+void Editor::buildScene() {
+  m_root = ui::box({.fill = colorSpecFromRole(ColorRole::Surface)});
+  m_root->setAnimationManager(&m_animations);
+  buildTabs();
+
+  auto header = ui::box({.out = &m_header, .fill = colorSpecFromRole(ColorRole::SurfaceContainer)});
+  header->addChild(ui::row({.out = &m_headerLeft, .align = FlexAlign::Center, .gap = Style::spaceXs},
+      toolbarButton(&m_open, "folder-open", "Open", [this] { activate(Action::Open); }),
+      toolbarButton(nullptr, "history", "", [this] { activate(Action::Recents); })));
+  header->addChild(ui::row({.out = &m_headerRight, .align = FlexAlign::Center, .gap = Style::spaceXs},
+      toolbarButton(&m_save, "device-floppy", "Save", [this] { activate(Action::Save); }),
+      toolbarButton(nullptr, "info-circle", "", [this] { activate(Action::Info); }),
+      toolbarButton(&m_more, "dots-vertical", "", [this] { setMenu(!m_menuFrame->visible()); })));
+  header->addChild(ui::label({.out = &m_title, .text = "Untitled", .fontSize = Style::fontSizeBody,
+                             .fontWeight = FontWeight::SemiBold, .color = colorSpecFromRole(ColorRole::OnSurface),
+                             .maxLines = 1, .textAlign = TextAlign::Center, .ellipsize = TextEllipsize::Middle}));
+  m_root->addChild(std::move(header));
+
+  auto editorLayer = std::make_unique<Node>();
+  m_editorLayer = editorLayer.get();
+  m_editorLayer->setClipChildren(true);
+  m_root->addChild(std::move(editorLayer));
+  buildTools();
+  m_root->addChild(ui::label({.out = &m_status, .fontSize = Style::fontSizeCaption,
+                             .maxLines = 2, .ellipsize = TextEllipsize::End, .visible = false}));
+  m_root->addChild(ui::label({.out = &m_position, .fontSize = Style::fontSizeCaption,
+                             .color = colorSpecFromRole(ColorRole::OnSurfaceVariant), .maxLines = 1}));
+
+  auto dismiss = ui::inputArea({.out = &m_menuDismiss, .acceptedButtons = InputArea::buttonMask(BTN_LEFT),
+                                .visible = false, .onPress = [this](const InputArea::PointerData& event) {
+    if (event.pressed) {
+      setMenu(false);
+    }
+  }});
+  dismiss->setZIndex(10);
+  m_root->addChild(std::move(dismiss));
+  auto menuFrame = ui::box({.out = &m_menuFrame, .fill = colorSpecFromRole(ColorRole::SurfaceContainerHigh),
+                            .styleRadius = Style::radiusLg, .visible = false});
+  menuFrame->setZIndex(11);
+  auto menu = std::make_unique<ContextMenuControl>();
+  m_menu = menu.get();
+  menu->setCompact(true);
+  menu->setMenuWidth(menuWidth);
+  menu->setEntries({
+      {.id = static_cast<int>(Action::New), .label = "New Tab", .glyph = "file-plus", .shortcut = "Ctrl+T"},
+      {.id = static_cast<int>(Action::Open), .label = "Open…", .glyph = "folder-open", .shortcut = "Ctrl+O"},
+      {.id = static_cast<int>(Action::Save), .label = "Save", .glyph = "device-floppy", .shortcut = "Ctrl+S"},
+      {.id = static_cast<int>(Action::SaveAs), .label = "Save As…", .shortcut = "Ctrl+Shift+S"},
+      {.label = "", .separator = true},
+      {.id = static_cast<int>(Action::Undo), .label = "Undo", .glyph = "arrow-back-up", .shortcut = "Ctrl+Z"},
+      {.id = static_cast<int>(Action::Redo), .label = "Redo", .glyph = "arrow-forward-up", .shortcut = "Ctrl+Shift+Z"},
+      {.label = "", .separator = true},
+      {.id = static_cast<int>(Action::Find), .label = "Find", .glyph = "search", .shortcut = "Ctrl+F"},
+      {.id = static_cast<int>(Action::Replace), .label = "Find and Replace", .shortcut = "Ctrl+H"},
+      {.id = static_cast<int>(Action::Info), .label = "Document Info", .glyph = "info-circle"},
+      {.id = static_cast<int>(Action::Preferences), .label = "Preferences", .glyph = "settings", .shortcut = "Ctrl+,"},
+      {.id = static_cast<int>(Action::Recents), .label = "Recent Documents", .glyph = "history", .shortcut = "Ctrl+Shift+O"},
+      {.label = "", .separator = true},
+      {.id = static_cast<int>(Action::Close), .label = "Close Tab", .glyph = "x", .shortcut = "Ctrl+W"},
+      {.id = static_cast<int>(Action::Quit), .label = "Quit", .shortcut = "Ctrl+Q"},
+  });
+  menu->setOnActivate([this](const ContextMenuControlEntry& entry) {
+    setMenu(false);
+    activate(static_cast<Action>(entry.id));
+  });
+  menuFrame->addChild(std::move(menu));
+  m_root->addChild(std::move(menuFrame));
+
+  auto shade = ui::box({.out = &m_dialogShade, .fill = colorSpecFromRole(ColorRole::Scrim, 0.56F), .visible = false});
+  shade->setZIndex(20);
+  auto blocker = std::make_unique<InputArea>();
+  shade->addChild(std::move(blocker));
+  shade->addChild(ui::column({.out = &m_dialog, .align = FlexAlign::Stretch, .gap = Style::spaceMd,
+                              .padding = Style::spaceLg, .fill = colorSpecFromRole(ColorRole::SurfaceContainerHigh),
+                              .styleRadius = Style::radiusLg},
+      ui::label({.out = &m_dialogTitle, .fontSize = Style::fontSizeBody, .fontWeight = FontWeight::SemiBold}),
+      ui::label({.out = &m_dialogMessage, .fontSize = Style::fontSizeBody,
+                 .color = colorSpecFromRole(ColorRole::OnSurfaceVariant), .maxLines = 0}),
+      ui::row({.align = FlexAlign::Center, .justify = FlexJustify::End, .gap = Style::spaceSm},
+          ui::button({.text = "Cancel", .controlHeight = Style::controlHeightSm, .variant = ButtonVariant::Ghost,
+                      .onClick = [this] { dismissDialog(); }}),
+          ui::button({.out = &m_dialogOther, .controlHeight = Style::controlHeightSm, .variant = ButtonVariant::Ghost,
+                      .onClick = [this] { chooseDialog(m_otherChoice); }}),
+          ui::button({.out = &m_dialogPrimary, .controlHeight = Style::controlHeightSm, .variant = ButtonVariant::Primary,
+                      .onClick = [this] { chooseDialog(m_primaryChoice); }}))));
+  m_root->addChild(std::move(shade));
+}
+
+void Editor::layout() {
+  auto& renderer = m_surface.renderTarget().renderer();
+  const float w = static_cast<float>(m_surface.width());
+  const float h = static_cast<float>(m_surface.height());
+  const float edge = Style::spaceSm;
+  const float margin = Style::spaceMd;
+  if (!m_dropdown->isSelectDropdownOpen()) {
+    m_dropdown->setParent(m_surface.xdgSurface(), m_surface.wlSurface(),
+                          m_connection.outputForSurface(m_surface.wlSurface()));
+  }
+  m_root->arrange(renderer, {0, 0, w, h});
+  layoutTabs(w);
+  const float headerTop = m_tabHeader->height();
+  const float chromeEnd = headerTop + headerHeight;
+  m_header->arrange(renderer, {0, headerTop, w, headerHeight});
+  const auto left = m_headerLeft->measure(renderer, {});
+  const auto right = m_headerRight->measure(renderer, {});
+  m_headerLeft->arrange(renderer, {edge, 0, left.width, headerHeight});
+  m_headerRight->arrange(renderer, {w - edge - right.width, 0, right.width, headerHeight});
+  const float titleInset = std::max(left.width, right.width) + 2 * edge;
+  m_title->setMaxWidth(std::max(1.0F, w - 2 * titleInset));
+  m_title->measure(renderer);
+  const auto titleHeight = m_title->height();
+  m_title->arrange(renderer, {titleInset, (headerHeight - titleHeight) / 2, m_title->maxWidth(), titleHeight});
+
+  const auto [line, column] = lineColumn(tab().state.document.text, m_editor->cursorOffset(),
+                                         tab().state.options.tabWidth);
+  m_position->setText(std::format("Ln {}, Col {}", line, column));
+  m_position->measure(renderer);
+  const float positionWidth = m_position->width();
+  float footer = m_position->height() + 2 * edge;
+  if (m_status->visible()) {
+    m_status->setMaxWidth(std::max(1.0F, w - positionWidth - 3 * margin));
+    m_status->measure(renderer);
+    const auto height = m_status->height();
+    footer = std::max(footer, height + 2 * edge);
+    m_status->arrange(renderer, {margin, h - footer + edge, m_status->maxWidth(), height});
+  }
+  m_position->arrange(renderer, {w - positionWidth - margin, h - footer + edge,
+                                 positionWidth, m_position->height()});
+  const float bodyTop = layoutSearch(w, chromeEnd);
+  const float bodyHeight = std::max(1.0F, h - bodyTop - footer);
+  const float minSidebarWidth = m_panel == Panel::Recents ? 250.0F : 292.0F;
+  const float sidebarWidth = m_panel == Panel::None ? 0.0F : std::clamp(w * 0.41F, minSidebarWidth, 345.0F);
+  const float editorWidth = std::max(1.0F, w - sidebarWidth);
+  m_editorLayer->arrange(renderer, {0, bodyTop, editorWidth, bodyHeight});
+  m_editor->arrange(renderer, {margin, edge, std::max(1.0F, editorWidth - 2 * margin),
+                                std::max(1.0F, bodyHeight - 2 * edge)});
+  if (m_sidebar->visible()) {
+    m_sidebar->arrange(renderer, {editorWidth, bodyTop, sidebarWidth, bodyHeight});
+    auto* panel = m_panel == Panel::Info ? m_info : m_panel == Panel::Preferences ? m_preferences : m_recents;
+    panel->arrange(renderer, {0, 0, sidebarWidth, bodyHeight});
+  }
+  if (m_menuFrame->visible()) {
+    const auto height = m_menu->measure(renderer, {}).height;
+    m_menuDismiss->arrange(renderer, {0, 0, w, h});
+    m_menuFrame->arrange(renderer, {w - menuWidth - edge, chromeEnd + edge / 2, menuWidth, height});
+    m_menu->arrange(renderer, {0, 0, menuWidth, height});
+  }
+  if (m_dialogShade->visible()) {
+    const float width = std::min(w - 2 * margin, 430.0F);
+    m_dialogShade->arrange(renderer, {0, 0, w, h});
+    m_dialogShade->children().front()->arrange(renderer, {0, 0, w, h});
+    m_dialogMessage->setMaxWidth(std::max(1.0F, width - 2 * Style::spaceLg));
+    const auto height = m_dialog->measure(renderer, {.minWidth = width, .maxWidth = width}).height;
+    m_dialog->arrange(renderer, {(w - width) / 2, (h - height) / 2, width, height});
+  }
+}
+
+void Editor::pointer(const PointerEvent& event) {
+  if (m_dropdown->isSelectDropdownOpen()) {
+    const bool onDropdown = event.surface == m_dropdown->wlSurface();
+    if (m_dropdown->onPointerEvent(event) || onDropdown) {
+      return;
+    }
+    if (event.type == PointerEvent::Type::Button && event.pressed) {
+      m_dropdown->closeSelectDropdown();
+      return;
+    }
+  }
+  if (event.surface && event.surface != m_surface.wlSurface()) {
+    return;
+  }
+  const auto x = static_cast<float>(event.sx);
+  const auto y = static_cast<float>(event.sy);
+  switch (event.type) {
+  case PointerEvent::Type::Enter: m_dispatcher.pointerEnter(x, y, event.serial); break;
+  case PointerEvent::Type::Leave: m_dispatcher.pointerLeave(); break;
+  case PointerEvent::Type::Motion:
+    updateTabDrag(x, y);
+    m_dispatcher.pointerMotion(x, y, event.serial);
+    break;
+  case PointerEvent::Type::Button:
+    if (!m_dispatcher.pointerButton(x, y, event.button, event.pressed, event.serial, event.time, event.touch)
+        && event.pressed && event.button == BTN_LEFT && y < m_tabHeader->height() + headerHeight
+        && !m_dialogShade->visible()) {
+      m_surface.beginMove(event.serial);
+    }
+    break;
+  case PointerEvent::Type::Axis:
+    m_dispatcher.pointerAxis(x, y, event.axis, event.axisSource, event.axisValue, event.axisDiscrete, event.axisValue120,
+                            event.axisLines, event.axisGestureSerial);
+    break;
+  }
+}
+
+void Editor::key(const KeyboardEvent& event) {
+  if (m_dropdown->isSelectDropdownOpen()) {
+    m_dropdown->onKeyboardEvent(event);
+    return;
+  }
+  if (!event.pressed) {
+    return;
+  }
+  if (event.sym == XKB_KEY_Escape && m_tabDrag) {
+    cancelTabDrag();
+    m_dispatcher.cancelPointerCapture();
+    return;
+  }
+  if (m_dialogShade->visible()) {
+    if (event.sym == XKB_KEY_Escape) {
+      dismissDialog();
+    } else if (event.sym == XKB_KEY_Tab || event.sym == XKB_KEY_ISO_Left_Tab) {
+      m_dispatcher.cycleTabFocusInSubtree(m_dialog, event.modifiers & KeyMod::Shift);
+    } else {
+      m_dispatcher.keyEvent(event.sym, event.utf32, event.modifiers, true, event.preedit);
+    }
+    return;
+  }
+  if (m_menuFrame->visible()) {
+    if (event.sym == XKB_KEY_Escape) {
+      setMenu(false);
+    } else if (event.sym == XKB_KEY_Up || event.sym == XKB_KEY_Down) {
+      m_menu->moveHighlight(event.sym == XKB_KEY_Up ? -1 : 1);
+    } else if (!event.repeat && KeySymbol::isEnterOrSpace(event.sym)) {
+      m_menu->activateHighlighted();
+    }
+    return;
+  }
+  if (!event.repeat && !event.preedit) {
+    const auto shortcut = xkb_keysym_to_lower(event.sym);
+    const bool tabKey = event.sym == XKB_KEY_Tab || event.sym == XKB_KEY_ISO_Left_Tab;
+    if (tabKey && (event.modifiers == KeyMod::Ctrl || event.modifiers == (KeyMod::Ctrl | KeyMod::Shift))) {
+      stepTab(event.modifiers & KeyMod::Shift ? -1 : 1);
+      return;
+    }
+    if (event.modifiers == KeyMod::Ctrl) {
+      switch (shortcut) {
+      case XKB_KEY_t: case XKB_KEY_n: activate(Action::New); return;
+      case XKB_KEY_o: activate(Action::Open); return;
+      case XKB_KEY_s: activate(Action::Save); return;
+      case XKB_KEY_w: activate(Action::Close); return;
+      case XKB_KEY_q: activate(Action::Quit); return;
+      case XKB_KEY_f: activate(Action::Find); return;
+      case XKB_KEY_h: activate(Action::Replace); return;
+      case XKB_KEY_comma: activate(Action::Preferences); return;
+      default: break;
+      }
+    }
+    if (event.modifiers == (KeyMod::Ctrl | KeyMod::Shift) && (shortcut == XKB_KEY_s || shortcut == XKB_KEY_o)) {
+      activate(shortcut == XKB_KEY_s ? Action::SaveAs : Action::Recents);
+      return;
+    }
+    if (event.sym == XKB_KEY_F3 && m_searchBar->visible()) {
+      findNext(event.modifiers & KeyMod::Shift ? -1 : 1);
+      return;
+    }
+    if (KeySymbol::isEnter(event.sym) && event.modifiers == KeyMod::Shift
+        && m_dispatcher.focusedArea() == m_query->inputArea()) {
+      findNext(-1);
+      return;
+    }
+    if (event.sym == XKB_KEY_Escape) {
+      if (m_searchBar->visible()) {
+        setSearch(false);
+      } else if (m_panel != Panel::None) {
+        setPanel(Panel::None);
+      }
+      return;
+    }
+    if (tabKey && m_dispatcher.focusedArea() != m_editor->inputArea()) {
+      m_dispatcher.cycleTabFocus(event.modifiers & KeyMod::Shift);
+      return;
+    }
+  }
+  m_dispatcher.keyEvent(event.sym, event.utf32, event.modifiers, true, event.preedit);
+}
+
+void Editor::focusEditor() {
+  if (m_editor->enabled()) {
+    m_dispatcher.setFocus(m_editor->inputArea());
+  }
+}
+
+void Editor::setMenu(bool open) {
+  if (open) {
+    m_dropdown->closeSelectDropdown();
+    cancelTabDrag();
+  }
+  m_menuFrame->setVisible(open);
+  m_menuDismiss->setVisible(open);
+  if (open) {
+    m_dispatcher.setFocus(nullptr);
+    m_menu->setHighlightedIndex(0);
+  } else {
+    focusEditor();
+  }
+  m_surface.requestLayout();
+}
+
+void Editor::showDialog(std::string title, std::string message, DialogChoice other, DialogChoice primary) {
+  m_dropdown->closeSelectDropdown();
+  cancelTabDrag();
+  m_otherChoice = std::move(other);
+  m_primaryChoice = std::move(primary);
+  m_dialogTitle->setText(std::move(title));
+  m_dialogMessage->setText(std::move(message));
+  m_dialogOther->setText(m_otherChoice.text);
+  m_dialogOther->setVisible(static_cast<bool>(m_otherChoice.run));
+  m_dialogPrimary->setText(m_primaryChoice.text);
+  m_dialogShade->setVisible(true);
+  m_dispatcher.setFocus(nullptr);
+  m_dispatcher.cycleTabFocusInSubtree(m_dialog, false);
+  m_surface.requestLayout();
+}
+
+void Editor::dismissDialog() {
+  m_dialogShade->setVisible(false);
+  m_otherChoice = {};
+  m_primaryChoice = {};
+  m_afterSave.reset();
+  focusEditor();
+  m_surface.requestLayout();
+  const std::weak_ptr<int> lifetime = m_lifetime;
+  DeferredCall::callLater([this, lifetime] {
+    if (!lifetime.expired() && running()) {
+      drainOpenFiles();
+    }
+  });
+}
+
+void Editor::chooseDialog(const DialogChoice& choice) {
+  auto action = choice.run;
+  auto continuation = m_afterSave;
+  dismissDialog();
+  m_afterSave = continuation;
+  if (action) {
+    action();
+  }
+}
+
+void Editor::sync() {
+  const auto title = tabTitle(tab());
+  refreshTab(tab());
+  if (m_title->text() != title) {
+    m_title->setText(title);
+    m_surface.setTitle(title + " — Lucarne");
+  }
+  const bool available = m_sessionReady && !m_working && !m_chooser;
+  for (auto* button : {m_open, m_save, m_more}) {
+    button->setEnabled(available);
+  }
+  m_tabAdd->setEnabled(available && m_tabs.size() < maxTabs);
+  const bool edit = m_sessionReady && !m_opening && !m_chooser;
+  if (edit != m_editor->enabled()) {
+    if (!edit) {
+      m_dispatcher.setFocus(nullptr);
+    }
+    m_editor->setEnabled(edit);
+    if (edit && m_connection.lastKeyboardSurface() == m_surface.wlSurface()) {
+      focusEditor();
+    }
+  }
+}
+
+void Editor::setStatus(std::string text, bool error) {
+  m_status->setVisible(!text.empty());
+  m_status->setText(std::move(text));
+  m_status->setColor(colorSpecFromRole(error ? ColorRole::Error : ColorRole::OnSurfaceVariant));
+  m_surface.requestLayout();
+}
+
+void Editor::activate(Action action) {
+  if (m_dialogShade->visible()) {
+    return;
+  }
+  if (!m_sessionReady || m_working || m_chooser) {
+    if (action == Action::Close || action == Action::Quit) {
+      if (m_chooser) {
+        g_cancellable_cancel(m_chooser);
+      } else {
+        setStatus("Wait for the file operation to finish.");
+      }
+    }
+    return;
+  }
+  if (dirty() && action == Action::Close) {
+    showDialog("Save changes?", "Save this document before closing its tab?",
+               {"Discard", [this, action] { runAction(action); }},
+               {"Save", [this, action] {
+                 m_afterSave = action;
+                 runAction(Action::Save);
+               }});
+    return;
+  }
+  runAction(action);
+}
+
+void Editor::runAction(Action action) {
+  switch (action) {
+  case Action::New:
+    if (m_tabs.size() < maxTabs) {
+      addTab();
+    } else {
+      setStatus("Close a tab before opening another.", true);
+    }
+    break;
+  case Action::Open: chooseFile(false); break;
+  case Action::Save:
+    focusEditor();
+    if (tab().state.document.path.empty()) {
+      chooseFile(true);
+    } else {
+      saveFile(tab().state.document.path);
+    }
+    break;
+  case Action::SaveAs: chooseFile(true); break;
+  case Action::Undo:
+    focusEditor();
+    m_dispatcher.keyEvent(XKB_KEY_z, 'z', KeyMod::Ctrl, true);
+    break;
+  case Action::Redo:
+    focusEditor();
+    m_dispatcher.keyEvent(XKB_KEY_Z, 'Z', KeyMod::Ctrl | KeyMod::Shift, true);
+    break;
+  case Action::Close: removeTab(m_selected); break;
+  case Action::Quit: quit(); break;
+  case Action::Info: setPanel(m_panel == Panel::Info ? Panel::None : Panel::Info); break;
+  case Action::Preferences: setPanel(m_panel == Panel::Preferences ? Panel::None : Panel::Preferences); break;
+  case Action::Recents: setPanel(m_panel == Panel::Recents ? Panel::None : Panel::Recents); break;
+  case Action::Find: setSearch(true); break;
+  case Action::Replace: setSearch(true, true); break;
+  }
+}
+
+} // namespace lucarne

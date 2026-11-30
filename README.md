@@ -1,0 +1,105 @@
+# Lucarne
+
+Lucarne is a small, independent native Wayland text editor for the Noctalia
+desktop. Its name is French for a small roof window. The icon pairs an indigo
+page and lavender text with a warm gold caret, alongside Lueur and Luciole.
+
+Lucarne uses the pinned C++23 Noctalia UI toolkit from Luciole for rendering and
+controls. Its C++23 application uses Wayland, EGL/OpenGL ES and GLib/GIO directly,
+without GTK or Qt. The Wayland and desktop-entry ID is `local.lucarne.Editor`.
+
+## Build and run
+
+On Arch or CachyOS, see the dependencies in [`packaging/arch/PKGBUILD`](packaging/arch/PKGBUILD).
+Meson verifies the pinned Luciole source archive on first setup.
+
+```sh
+meson setup build
+meson compile -C build
+meson test -C build --print-errorlogs
+./build/lucarne [FILE...]
+```
+
+Run `./build/lucarne` to resume your session, or pass one or more local filenames.
+Files opened from the shell or a file manager are added to the running editor
+when a session bus is available. To pick files from the window, use a desktop
+FileChooser portal. On Umbriel this can be
+[Luciole's chooser](https://docs.noctalia.dev/luciole/user/file-picker/).
+
+| Shortcut | Action |
+| --- | --- |
+| `Ctrl+T` / `Ctrl+N` | New tab |
+| `Ctrl+Tab` / `Ctrl+Shift+Tab` | Next / previous tab |
+| Drag a tab by its label | Reorder tabs |
+| `Ctrl+O` | Open |
+| `Ctrl+Shift+O` | Search recent documents |
+| `Ctrl+S` / `Ctrl+Shift+S` | Save / Save As |
+| `Ctrl+W` | Close tab; prompts before discarding unsaved changes |
+| `Ctrl+Q` | Quit and keep the editing session |
+| `Ctrl+F` / `Ctrl+H` | Find / Find and Replace |
+| `Enter` / `Shift+Enter` in Find | Next / previous match |
+| `F3` / `Shift+F3` | Next / previous match while Find is open |
+| `Ctrl+,` | Preferences |
+| `Tab` / `Shift+Tab` | Indent / outdent |
+| `Ctrl+A`, `Ctrl+X/C/V` | Select all, cut/copy/paste |
+| `Ctrl+Z`, `Ctrl+Shift+Z` | Undo, redo |
+
+The **Document** sidebar shows the filename and location, language, encoding,
+line endings, indentation settings and text statistics. Syntax coloring is
+automatic by filename for Markdown, configuration files, JSON, shell scripts,
+Python and C/C++; the language can also be selected per tab. Preferences let
+you choose an installed font from a dropdown and adjust its size, wrapping and
+the right-margin guide.
+
+Lucarne opens local UTF-8 text up to 256 KiB. It retains the UTF-8 BOM, existing line separators (including mixed
+endings) and the presence or absence of a final newline. Enter uses the first
+line-ending style found in the file. File reads and atomic saves run off the UI
+thread, and a file changed on disk can be saved to a separate path with Save As.
+
+Closing the window keeps open tabs, unsaved edits, cursor positions, preferences
+and recent files in `$XDG_STATE_HOME/lucarne/session.json`
+(`~/.local/state/lucarne/session.json` by default). Lucarne checkpoints while you
+edit and again on quit. It stores unsaved document contents locally in that
+private file. Closing an individual tab explicitly can discard its draft.
+The undo history is kept while a tab is open; it is rebuilt after restarting.
+
+The initial editor surface reshapes the whole buffer and keeps full undo
+snapshots. Files with thousands of lines can be slow to edit even within the
+size limit. Very large files and IDE features are outside this first version.
+
+## Noctalia colors
+
+Lucarne watches `$XDG_CONFIG_HOME/lucarne/colors.toml` (`~/.config/lucarne/colors.toml`
+by default) and retains the last valid palette if a write is temporarily invalid.
+If no Lucarne palette is present, it follows the live Luciole palette generated
+by Noctalia. If neither file exists, it uses the built-in dark palette. For a
+separate Lucarne palette, use the packaged Noctalia template:
+
+```toml
+[theme.templates.user.lucarne]
+input_path = "/usr/share/lucarne/noctalia/colors.toml.tpl"
+output_path = "$XDG_CONFIG_HOME/lucarne/colors.toml"
+```
+
+For a source build, change `input_path` to the absolute path to
+[`assets/noctalia/colors.toml.tpl`](assets/noctalia/colors.toml.tpl).
+To preview the exact same palette as Luciole without configuring a second
+template, enable Luciole's Noctalia template and run:
+
+```sh
+LUCARNE_USE_LUCIOLE_PALETTE=1 ./build/lucarne
+```
+
+## Build the Arch/CachyOS package
+
+From the project root, create the local source archive and run `makepkg`:
+
+```sh
+tar -czf packaging/arch/lucarne-0.2.1.tar.gz --transform='s,^,lucarne-0.2.1/,' \
+  meson.build src assets subprojects/luciole.wrap subprojects/packagefiles tests LICENSE README.md
+makepkg -D packaging/arch
+```
+
+The recipe takes Lucarne's source from this local archive and verifies the
+downloaded Luciole toolkit against its pinned checksum. The package registers
+Lucarne for `text/plain` in **Open With**.

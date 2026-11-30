@@ -1,0 +1,86 @@
+#include "session.h"
+
+#include <cstdlib>
+#include <fstream>
+#include <glib.h>
+#include <memory>
+#include <print>
+#include <stdexcept>
+
+namespace fs = std::filesystem;
+using namespace lucarne;
+
+namespace {
+void require(bool condition, std::string_view message) {
+  if (!condition) {
+    throw std::runtime_error(std::string(message));
+  }
+}
+
+struct ScratchDirectory {
+  fs::path path;
+  ScratchDirectory() {
+    const std::unique_ptr<char, decltype(&g_free)> name(g_dir_make_tmp("lucarne-session-XXXXXX", nullptr), g_free);
+    require(name != nullptr, "Could not create scratch directory");
+    path = name.get();
+  }
+  ~ScratchDirectory() {
+    std::error_code error;
+    fs::remove_all(path, error);
+  }
+};
+} // namespace
+
+int main() {
+  try {
+    ScratchDirectory scratch;
+    g_setenv("XDG_STATE_HOME", scratch.path.c_str(), TRUE);
+    const auto path = scratch.path / "notes.md";
+    const std::string saved = "# Notes\r\n";
+    std::ofstream(path, std::ios::binary) << saved;
+    auto loaded = readDocument(path);
+    require(loaded.has_value(), "Could not open fixture");
+    auto document = std::move(*loaded);
+    document.text += "Unsaved";
+    SessionData latest;
+    latest.tabs.resize(2);
+    latest.tabs[0].document = std::move(document);
+    latest.tabs[0].savedText = saved;
+    latest.tabs[0].options.tabWidth = 8;
+    latest.tabs[0].cursor = 5;
+    latest.tabs[0].anchor = 1;
+    latest.tabs[0].scrollY = 15;
+    latest.tabs[1].document.text = "Café — draft";
+    latest.recent.push_back(path);
+    latest.view.wrap = false;
+    latest.view.font = "DejaVu Sans Mono";
+    latest.selected = 1;
+    {
+      SessionStore session;
+      session.queue({});
+      session.queue(latest);
+      require(session.flush(), "Could not persist session");
+    }
+    const auto statePath = scratch.path / "lucarne/session.json";
+    const auto mode = fs::status(statePath).permissions();
+    require((mode & fs::perms::all) == (fs::perms::owner_read | fs::perms::owner_write),
+            "Session containing drafts is not private");
+    std::ofstream(path, std::ios::binary) << "External edit";
+    const auto restored = SessionStore().load();
+    require(restored.tabs.size() == 2 && restored.selected == 1, "Tab order or selection was lost");
+    const auto& named = restored.tabs[0];
+    require(named.dirty() && named.document.text == saved + "Unsaved" && named.document.lineEnding == "\r\n",
+            "Named draft or line endings were lost");
+    require(named.cursor == 5 && named.anchor == 1 && named.scrollY == 15 && named.options.tabWidth == 8,
+            "Caret, viewport, or document options were lost");
+    require(restored.tabs[1].dirty() && restored.tabs[1].document.text == "Café — draft"
+            && restored.tabs[1].document.path.empty(), "Untitled draft was lost");
+    require(!restored.view.wrap && restored.view.font == latest.view.font && restored.recent == latest.recent,
+            "View preferences or recent files were lost");
+    require(!saveDocument(path, named.document.text, false, path, named.document.version, {}),
+            "Restoring a draft allowed overwriting an external edit");
+  } catch (const std::exception& error) {
+    std::println(stderr, "{}", error.what());
+    return EXIT_FAILURE;
+  }
+}

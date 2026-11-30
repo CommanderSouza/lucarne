@@ -1,0 +1,12 @@
+[Desktop Entry]
+Type=Application
+Name=Lucarne
+GenericName=Text Editor
+Comment=Edit plain-text files
+Exec=lucarne -- %F
+Icon=local.lucarne.Editor
+Terminal=false
+Categories=Utility;TextEditor;
+MimeType=text/plain;
+Keywords=Text;Editor;Notes;Plain Text;
+StartupNotify=true

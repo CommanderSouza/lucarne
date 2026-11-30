@@ -1,0 +1,219 @@
+#pragma once
+
+#include "session.h"
+#include "core/timer_manager.h"
+#include "render/animation/animation_manager.h"
+#include "render/scene/input_dispatcher.h"
+#include "ui/signal.h"
+#include "wayland/toplevel_surface.h"
+
+#include <gio/gio.h>
+#include <deque>
+#include <memory>
+
+class Box;
+class Button;
+class ContextMenuControl;
+class Flex;
+class Input;
+class InputArea;
+class Label;
+class Node;
+class ScrollView;
+class Select;
+class SelectDropdownPopup;
+class Stepper;
+class TextInputService;
+class Toggle;
+struct KeyboardEvent;
+struct PointerEvent;
+struct _XdpPortal;
+
+namespace lucarne {
+
+class Editor {
+public:
+  Editor(WaylandConnection& connection, RenderContext& renderer, TextInputService& textInput,
+         std::vector<std::filesystem::path> initialFiles);
+  ~Editor();
+  bool running() const { return m_surface.isRunning(); }
+  void openPaths(std::vector<std::filesystem::path> paths);
+
+private:
+  enum class Action { New, Open, Save, SaveAs, Undo, Redo, Close, Quit, Info, Preferences, Recents, Find, Replace };
+  enum class Panel { None, Info, Preferences, Recents };
+  struct Tab {
+    TabState state;
+    Box* labelBox = nullptr;
+    Label* label = nullptr;
+    Button* close = nullptr;
+    InputArea* select = nullptr;
+    Input* input = nullptr;
+  };
+  struct DialogChoice {
+    std::string text;
+    std::function<void()> run;
+  };
+  struct TabDrag {
+    Tab* source;
+    float startX;
+    float startY;
+    float gripX;
+    float x;
+    float y;
+    bool moving = false;
+  };
+
+  void buildScene();
+  void buildTabs();
+  void layoutTabs(float width);
+  void updateTabDrag(float x, float y);
+  void finishTabDrag(float x, float y, bool insideTab);
+  void cancelTabDrag();
+  std::size_t tabDropSlot(float x) const;
+  int tabDragScrollDirection() const;
+  void buildTools();
+  float layoutSearch(float width, float top);
+  void layout();
+  void pointer(const PointerEvent& event);
+  void key(const KeyboardEvent& event);
+  void focusEditor();
+  void setMenu(bool open);
+  void showDialog(std::string title, std::string message, DialogChoice other, DialogChoice primary);
+  void dismissDialog();
+  void chooseDialog(const DialogChoice& choice);
+  void sync();
+  void setStatus(std::string text, bool error = false);
+  void activate(Action action);
+  void runAction(Action action);
+  void addTab(TabState state = {});
+  void selectTab(std::size_t index);
+  void stepTab(int delta);
+  void closeTab(Tab* tab);
+  void removeTab(std::size_t index);
+  void setDocument(Document document);
+  void configureTab(Tab& tab);
+  void refreshTab(Tab& tab);
+  void restoreSession();
+  void queueSession();
+  void persistSession();
+  void quit();
+  void remember(const std::filesystem::path& path);
+  void drainOpenFiles();
+  void openNow(std::filesystem::path path);
+  void setPanel(Panel panel);
+  void updatePanel();
+  void refreshRecents();
+  void setSearch(bool show, bool replace = false);
+  void updateSearch(bool select = true);
+  void findNext(int delta);
+  void replaceMatches(bool all);
+  bool indentKey(Tab& tab, std::uint32_t sym, std::uint32_t modifiers);
+  void chooseFile(bool saveAs);
+  void openFile(std::filesystem::path path);
+  void saveFile(std::filesystem::path path, std::optional<FileVersion> approved = {});
+  template<class Work, class Done> void startJob(Work work, Done done);
+  Tab& tab() { return *m_tabs[m_selected]; }
+  const Tab& tab() const { return *m_tabs[m_selected]; }
+  bool dirty() const { return tab().state.dirty(); }
+  std::string tabTitle(const Tab& tab) const;
+
+  WaylandConnection& m_connection;
+  ToplevelSurface m_surface;
+  AnimationManager m_animations;
+  std::unique_ptr<SelectDropdownPopup> m_dropdown;
+  std::unique_ptr<Box> m_root;
+  InputDispatcher m_dispatcher;
+  Signal<>::ScopedConnection m_paletteChanged;
+  Box* m_header = nullptr;
+  Box* m_tabHeader = nullptr;
+  Box* m_tabClip = nullptr;
+  Box* m_tabDropMarker = nullptr;
+  Flex* m_tabGhost = nullptr;
+  Label* m_tabGhostLabel = nullptr;
+  Button* m_tabBack = nullptr;
+  Button* m_tabForward = nullptr;
+  Button* m_tabAdd = nullptr;
+  Node* m_editorLayer = nullptr;
+  Flex* m_headerLeft = nullptr;
+  Flex* m_headerRight = nullptr;
+  Input* m_editor = nullptr;
+  Label* m_title = nullptr;
+  Label* m_status = nullptr;
+  Label* m_position = nullptr;
+  Button* m_open = nullptr;
+  Button* m_save = nullptr;
+  Button* m_more = nullptr;
+  Box* m_menuFrame = nullptr;
+  InputArea* m_menuDismiss = nullptr;
+  ContextMenuControl* m_menu = nullptr;
+  Box* m_dialogShade = nullptr;
+  Flex* m_dialog = nullptr;
+  Label* m_dialogTitle = nullptr;
+  Label* m_dialogMessage = nullptr;
+  Button* m_dialogOther = nullptr;
+  Button* m_dialogPrimary = nullptr;
+  DialogChoice m_otherChoice;
+  DialogChoice m_primaryChoice;
+
+  std::vector<std::unique_ptr<Tab>> m_tabs;
+  std::size_t m_selected = 0;
+  std::size_t m_tabOffset = 0;
+  std::size_t m_visibleTabs = 0;
+  std::optional<TabDrag> m_tabDrag;
+  Timer m_tabDragScroll;
+  std::vector<std::filesystem::path> m_recent;
+  ViewOptions m_view;
+  std::shared_ptr<SessionStore> m_session = std::make_shared<SessionStore>();
+  Timer m_sessionTimer;
+  bool m_sessionReady = false;
+  std::deque<std::filesystem::path> m_openQueue;
+
+  Panel m_panel = Panel::None;
+  Box* m_sidebar = nullptr;
+  ScrollView* m_info = nullptr;
+  ScrollView* m_preferences = nullptr;
+  ScrollView* m_recents = nullptr;
+  Label* m_fileInfo = nullptr;
+  Label* m_statistics = nullptr;
+  Select* m_language = nullptr;
+  Language m_detectedLanguage = Language::Plain;
+  Select* m_endings = nullptr;
+  Select* m_encoding = nullptr;
+  Toggle* m_autoIndent = nullptr;
+  Select* m_indentCharacter = nullptr;
+  Stepper* m_tabWidth = nullptr;
+  Stepper* m_indentWidth = nullptr;
+  Select* m_font = nullptr;
+  std::vector<std::string> m_fontFamilies;
+  Stepper* m_fontSize = nullptr;
+  Toggle* m_wrap = nullptr;
+  Toggle* m_showMargin = nullptr;
+  Stepper* m_marginColumn = nullptr;
+  Input* m_recentFilter = nullptr;
+  Flex* m_recentList = nullptr;
+  std::optional<std::filesystem::path> m_firstRecent;
+
+  Box* m_searchBar = nullptr;
+  Flex* m_searchRow = nullptr;
+  Flex* m_replaceRow = nullptr;
+  Input* m_query = nullptr;
+  Input* m_replacement = nullptr;
+  Label* m_matchCount = nullptr;
+  Button* m_caseButton = nullptr;
+  Button* m_replaceOne = nullptr;
+  Button* m_replaceAll = nullptr;
+  bool m_matchCase = false;
+  bool m_replacing = false;
+  std::vector<std::pair<std::size_t, std::size_t>> m_matches;
+  std::optional<std::size_t> m_match;
+
+  std::optional<Action> m_afterSave;
+  bool m_working = false;
+  bool m_opening = false;
+  _XdpPortal* m_portal = nullptr;
+  GCancellable* m_chooser = nullptr;
+  std::shared_ptr<int> m_lifetime = std::make_shared<int>(0);
+};
+
+} // namespace lucarne

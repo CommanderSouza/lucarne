@@ -1,0 +1,687 @@
+--- a/lib/ui/controls/input.h
++++ b/lib/ui/controls/input.h
+@@ -38,6 +38,17 @@
+   void setPlaceholder(std::string_view placeholder);
+   void setFontSize(float size);
+   void setFontFamily(std::string family);
++  void setTabWidth(int columns);
++  void setWrap(bool wrap);
++  void setMarginColumn(int column);
++  void setHighlight(std::function<std::string(std::string_view)> highlight);
++  void refreshHighlight();
++  void setOnViewChanged(std::function<void()> callback) { m_onViewChanged = std::move(callback); }
++  std::size_t cursorOffset() const noexcept { return m_cursorPos; }
++  std::size_t anchorOffset() const noexcept { return m_selectionAnchor; }
++  std::pair<float, float> documentScroll() const noexcept;
++  void restoreDocumentScroll(float x, float y);
++  void replaceRange(std::size_t start, std::size_t end, std::string_view text);
+   void setLineEnding(std::string ending) { m_lineEnding = std::move(ending); }
+   void setAcceptTab(bool enabled) { m_acceptTab = enabled; }
+   void setControlHeight(float height);
+@@ -194,6 +205,8 @@
+   std::size_t byteForVerticalMove(std::size_t from, int lineDelta);
+   float contentTextHeight() const noexcept;
+   float textViewportHeight() const noexcept;
++  float documentLayoutWidth() const noexcept;
++  void clampMultilineScrollX();
+   float currentLineHeight() const noexcept;
+   void ensureCursorVisibleY();
+   void clampScrollOffsetY();
+@@ -218,6 +231,7 @@
+   RectNode* m_selectionRect = nullptr;
+   Label* m_label = nullptr;
+   RectNode* m_cursor = nullptr;
++  RectNode* m_marginGuide = nullptr;
+   InputArea* m_inputArea = nullptr;
+   InputArea* m_clearButtonArea = nullptr;
+   GlyphNode* m_clearButtonGlyph = nullptr;
+@@ -260,6 +274,11 @@
+   std::vector<RectNode*> m_selectionLineRects;
+   float m_scrollOffset = 0.0F;
+   float m_scrollOffsetY = 0.0F;
++  float m_contentWidth = 0.0F;
++  float m_marginX = 0.0F;
++  int m_marginColumn = 0;
++  bool m_wrap = true;
++  std::optional<std::pair<float, float>> m_restoredScroll;
+   // Multiline: the caret moved or the text changed since the last layout, so
+   // the next layout scrolls it into view. Otherwise layout keeps the offset.
+   bool m_revealCursorYPending = false;
+@@ -269,6 +288,10 @@
+   Timer m_cursorBlinkTimer;
+ 
+   std::function<void(const std::string&)> m_onChange;
++  std::function<std::string(std::string_view)> m_highlight;
++  std::function<void()> m_onViewChanged;
++  std::string m_highlightedText;
++  std::string m_highlightedMarkup;
+   std::function<void(bool)> m_onCompositionChange;
+   bool m_reportedComposing = false;
+   std::function<void(const std::string&)> m_onSubmit;
+--- a/lib/ui/controls/input.cpp
++++ b/lib/ui/controls/input.cpp
+@@ -260,7 +260,7 @@
+       ensureCursorStopsFresh();
+       const float textStartX = m_horizontalPadding + kTextInnerInset;
+       std::size_t offset = m_multiline
+-          ? pointToByteOffset(data.localX - textStartX, data.localY - kMultilinePadV + m_scrollOffsetY)
++          ? pointToByteOffset(data.localX - textStartX + m_scrollOffset, data.localY - kMultilinePadV + m_scrollOffsetY)
+           : xToByteOffset(data.localX - textStartX + m_scrollOffset - m_contentLeadSlack);
+       if (removedPreedit) {
+         offset = clampToUtf8End(m_value, std::min(offset, m_value.size()));
+@@ -322,7 +322,7 @@
+         }
+         clampScrollOffsetY();
+         const std::size_t offset =
+-            pointToByteOffset(data.localX - textStartX, data.localY - kMultilinePadV + m_scrollOffsetY);
++            pointToByteOffset(data.localX - textStartX + m_scrollOffset, data.localY - kMultilinePadV + m_scrollOffsetY);
+         extendPointerSelectionToByteOffset(offset);
+         updateInteractiveGeometry();
+         updateCursorVisibility();
+@@ -356,7 +356,7 @@
+     }
+   });
+   area->setOnAxisHandler([this](const InputArea::PointerData& data) {
+-    if (data.axis != WL_POINTER_AXIS_VERTICAL_SCROLL || m_inputArea == nullptr || !m_inputArea->focused()) {
++    if (m_inputArea == nullptr || (!m_multiline && !m_inputArea->focused())) {
+       return false;
+     }
+     if (m_multiline) {
+@@ -365,16 +365,28 @@
+       if (delta == 0.0F) {
+         return false;
+       }
+-      const float previous = m_scrollOffsetY;
+-      m_scrollOffsetY += delta;
++      const bool horizontal = data.axis == WL_POINTER_AXIS_HORIZONTAL_SCROLL;
++      if (horizontal && m_wrap) {
++        return false;
++      }
++      float& offset = horizontal ? m_scrollOffset : m_scrollOffsetY;
++      const float previous = offset;
++      offset += delta;
++      clampMultilineScrollX();
+       clampScrollOffsetY();
+-      if (std::abs(m_scrollOffsetY - previous) < 0.001F) {
++      if (std::abs(offset - previous) < 0.001F) {
+         return false;
+       }
+       updateInteractiveGeometry();
+       markPaintDirty();
++      if (m_onViewChanged) {
++        m_onViewChanged();
++      }
+       return true;
+     }
++    if (data.axis != WL_POINTER_AXIS_VERTICAL_SCROLL) {
++      return false;
++    }
+     const float delta = data.scrollSteps();
+     if (delta == 0.0F) {
+       return false;
+@@ -472,10 +484,84 @@
+ }
+ 
+ void Input::setFontFamily(std::string family) {
++  if (m_label->font().family == family) {
++    return;
++  }
+   m_label->setFontFamily(std::move(family));
+   markTextContentChanged();
+ }
+ 
++void Input::setTabWidth(int columns) {
++  if (m_label->font().tabWidth != columns) {
++    m_label->setTabWidth(columns);
++    markTextContentChanged();
++  }
++}
++
++void Input::setWrap(bool wrap) {
++  if (m_wrap != wrap) {
++    m_wrap = wrap;
++    markTextContentChanged();
++  }
++}
++
++void Input::setMarginColumn(int column) {
++  if (m_marginColumn == column) {
++    return;
++  }
++  m_marginColumn = column;
++  if (column > 0 && !m_marginGuide) {
++    auto guide = std::make_unique<RectNode>();
++    guide->setHitTestVisible(false);
++    m_marginGuide = static_cast<RectNode*>(m_textViewport->insertChildAt(0, std::move(guide)));
++  }
++  if (m_marginGuide) {
++    m_marginGuide->setVisible(column > 0);
++  }
++  markLayoutDirty();
++}
++
++void Input::setHighlight(std::function<std::string(std::string_view)> highlight) {
++  m_highlight = std::move(highlight);
++  refreshHighlight();
++}
++
++void Input::refreshHighlight() {
++  m_highlightedText.clear();
++  m_highlightedMarkup.clear();
++  updateDisplayText();
++  markLayoutDirty();
++}
++
++std::pair<float, float> Input::documentScroll() const noexcept {
++  return m_restoredScroll.value_or(std::pair{m_scrollOffset, m_scrollOffsetY});
++}
++
++void Input::restoreDocumentScroll(float x, float y) {
++  m_restoredScroll.emplace(x, y);
++  markLayoutDirty();
++}
++
++void Input::replaceRange(std::size_t start, std::size_t end, std::string_view text) {
++  removePreeditText();
++  start = clampToUtf8End(m_value, start);
++  end = clampToUtf8End(m_value, end);
++  if (end < start) {
++    std::swap(start, end);
++  }
++  pushUndoSnapshot(EditCoalesceKind::Discrete);
++  m_value.replace(start, end - start, text);
++  m_cursorPos = m_selectionAnchor = start + text.size();
++  m_goalCaretX = -1.0F;
++  updateDisplayText();
++  markTextContentChanged();
++  revealCursor();
++  notifyTextInputStateChanged(TextInputChangeCause::Other);
++  if (notifyCompositionChanged() && m_onChange) {
++    m_onChange(m_value);
++  }
++}
++
+ void Input::setControlHeight(float height) {
+   const float next = std::max(1.0F, height);
+   if (m_controlHeight == next) {
+@@ -976,8 +1062,9 @@
+   m_stopByte.push_back(0);
+   m_stopX.push_back(0.0F);
+   m_stopsInLogicalOrder = true;
+-  m_stopsBuiltForWidth = textViewportWidth();
++  m_stopsBuiltForWidth = documentLayoutWidth();
+   m_multilineLabelX = 0.0F;
++  m_contentWidth = 0.0F;
+ 
+   if (m_value.empty()) {
+     if (m_multiline) {
+@@ -1007,10 +1094,13 @@
+     m_stopX.resize(m_stopRect.size());
+     for (std::size_t i = 0; i < m_stopRect.size(); ++i) {
+       m_stopX[i] = m_stopRect[i].x;
++      m_contentWidth = std::max(m_contentWidth, m_stopX[i]);
+     }
+     // The stops are in layout coordinates, but the label draws from its leftmost line: when every line is
+     // right-aligned (RTL paragraphs in an LTR UI) that line starts inside the viewport.
+-    m_multilineLabelX = renderer.measureText(m_value, m_fontSize, m_label->font(), m_stopsBuiltForWidth).alignOffsetX;
++    if (m_wrap && std::ranges::none_of(m_stopRect, [](const auto& stop) { return stop.x == 0; })) {
++      m_multilineLabelX = renderer.measureText(m_value, m_fontSize, m_label->font(), m_stopsBuiltForWidth).alignOffsetX;
++    }
+   } else if (!showPasswordGlyphs) {
+     renderer.measureTextCursorStops(m_value, m_fontSize, m_stopByte, m_stopX, m_label->font());
+     if (m_stopX.size() != m_stopByte.size()) {
+@@ -1127,7 +1217,7 @@
+     return;
+   }
+   if (m_multiline) {
+-    m_label->setPosition(m_multilineLabelX, m_cachedLabelY - m_scrollOffsetY);
++    m_label->setPosition(m_multilineLabelX - m_scrollOffset, m_cachedLabelY - m_scrollOffsetY);
+     return;
+   }
+   if (m_value.empty()) {
+@@ -1152,7 +1242,7 @@
+   m_label->setVisible(!showPasswordGlyphs);
+ 
+   // Wrapped stops depend on the viewport width, not just the text.
+-  if (m_multiline && m_stopsBuiltForWidth != textViewportWidth()) {
++  if (m_multiline && m_stopsBuiltForWidth != documentLayoutWidth()) {
+     m_textMetricsDirty = true;
+     m_revealCursorYPending = true;
+   }
+@@ -1163,9 +1253,16 @@
+   if (m_multiline) {
+     // Only follow the caret when it moved or the text reflowed; any other
+     // relayout (e.g. a plugin re-render) keeps the user's wheel position.
+-    if (focused && m_revealCursorYPending) {
++    if (m_restoredScroll) {
++      m_scrollOffset = m_restoredScroll->first;
++      m_scrollOffsetY = m_restoredScroll->second;
++      m_restoredScroll.reset();
++      clampMultilineScrollX();
++      clampScrollOffsetY();
++    } else if (m_revealCursorYPending && (focused || hasSelection())) {
+       ensureCursorVisibleY();
+     } else {
++      clampMultilineScrollX();
+       clampScrollOffsetY();
+     }
+     m_revealCursorYPending = false;
+@@ -1176,9 +1273,14 @@
+   }
+ 
+   if (m_multiline) {
+-    m_label->setMaxWidth(textViewportWidth());
++    m_label->setMaxWidth(documentLayoutWidth());
+     m_label->measure(renderer);
+     m_cachedLabelY = kMultilinePadV;
++    if (m_marginColumn > 0) {
++      m_marginX = renderer.measureText(std::string(m_marginColumn, '0'), m_fontSize, m_label->font()).width;
++      m_marginGuide->setStyle({.fill = resolved(ColorRole::OutlineVariant), .fillMode = FillMode::Solid});
++      m_marginGuide->setFrameSize(1.0F, h);
++    }
+   } else if (!showPasswordGlyphs) {
+     if (m_value.empty() && !m_placeholder.empty()) {
+       m_label->measure(renderer);
+@@ -1703,6 +1805,9 @@
+ 
+ void Input::notifyTextInputStateChanged(TextInputChangeCause cause) {
+   ++m_editRevision;
++  if (m_onViewChanged) {
++    m_onViewChanged();
++  }
+   if (m_textInputService == nullptr) {
+     return;
+   }
+@@ -1907,6 +2012,18 @@
+ }
+ 
+ void Input::updateDisplayText() {
++  if (m_multiline && m_highlight && !m_value.empty() && !composing()) {
++    if (m_highlightedText != m_value) {
++      m_highlightedText = m_value;
++      m_highlightedMarkup = m_highlight(m_value);
++    }
++    if (!m_highlightedMarkup.empty()) {
++      m_label->setUseMarkup(true);
++      m_label->setText(m_highlightedMarkup);
++      return;
++    }
++  }
++  m_label->setUseMarkup(false);
+   if (m_value.empty() && !m_placeholder.empty()) {
+     m_labelVisibleSlice.clear();
+     m_label->setText(m_placeholder);
+@@ -1988,7 +2105,10 @@
+     if (multilineStopsValid()) {
+       stop = m_stopRect[stopIndexForByte(m_cursorPos)];
+     }
+-    m_cursor->setPosition(stop.x, stop.y + kMultilinePadV - m_scrollOffsetY);
++    m_cursor->setPosition(stop.x - m_scrollOffset, stop.y + kMultilinePadV - m_scrollOffsetY);
++    if (m_marginGuide) {
++      m_marginGuide->setPosition(m_marginX - m_scrollOffset, 0.0F);
++    }
+     m_cursor->setFrameSize(kCursorWidth, std::max(1.0F, stop.height));
+ 
+     m_selectionRect->setVisible(false);
+@@ -2134,6 +2254,13 @@
+   return std::max(0.0F, h - kMultilinePadV * 2.0F);
+ }
+ 
++float Input::documentLayoutWidth() const noexcept { return m_wrap ? textViewportWidth() : 0.0F; }
++
++void Input::clampMultilineScrollX() {
++  const float maxOffset = m_wrap ? 0.0F : std::max(0.0F, m_contentWidth - textViewportWidth() + kCursorWidth);
++  m_scrollOffset = std::clamp(m_scrollOffset, 0.0F, maxOffset);
++}
++
+ float Input::currentLineHeight() const noexcept {
+   if (multilineStopsValid()) {
+     return std::max(1.0F, m_stopRect[stopIndexForByte(m_cursorPos)].height);
+@@ -2152,6 +2279,11 @@
+     return;
+   }
+   const TextCursorStop& stop = m_stopRect[stopIndexForByte(m_cursorPos)];
++  if (!m_wrap) {
++    const float right = std::max(1.0F, textViewportWidth() - kCursorWidth);
++    m_scrollOffset = std::clamp(m_scrollOffset, std::max(0.0F, stop.x - right), std::max(0.0F, stop.x));
++  }
++  clampMultilineScrollX();
+   if (stop.y < m_scrollOffsetY) {
+     m_scrollOffsetY = stop.y;
+   } else if (stop.y + stop.height > m_scrollOffsetY + viewH) {
+@@ -2810,7 +2942,7 @@
+   for (std::size_t i = 0; i < lines.size(); ++i) {
+     const LineSpan& span = lines[i];
+     RectNode* rect = m_selectionLineRects[i];
+-    rect->setPosition(span.x0, span.y + kMultilinePadV - m_scrollOffsetY);
++    rect->setPosition(span.x0 - m_scrollOffset, span.y + kMultilinePadV - m_scrollOffsetY);
+     rect->setFrameSize(std::max(1.0F, span.x1 - span.x0), std::max(1.0F, span.h));
+     rect->setVisible(true);
+   }
+--- a/lib/render/core/renderer.h
++++ b/lib/render/core/renderer.h
+@@ -40,6 +40,7 @@
+   FontWeight weight = FontWeight::Normal;
+   std::string family;
+   std::string features;
++  int tabWidth = 0;
+ 
+   bool operator==(const TextFont&) const = default;
+ };
+--- a/lib/render/scene/text_node.h
++++ b/lib/render/scene/text_node.h
+@@ -84,6 +84,13 @@
+     markLayoutDirty();
+   }
+ 
++  void setTabWidth(int columns) {
++    if (m_font.tabWidth != columns) {
++      m_font.tabWidth = columns;
++      markLayoutDirty();
++    }
++  }
++
+   TextAlign textAlign() const noexcept { return m_textAlign; }
+ 
+   void setTextAlign(TextAlign align) {
+--- a/lib/ui/controls/label.h
++++ b/lib/ui/controls/label.h
+@@ -44,6 +44,7 @@
+   void setFontSize(float size);
+   void setFontFamily(std::string family);
+   void setFontFeatures(std::string features);
++  void setTabWidth(int columns);
+   void setColor(const ColorSpec& color);
+   // Explicit fixed color.
+   void setColor(const Color& color);
+--- a/lib/ui/controls/label.cpp
++++ b/lib/ui/controls/label.cpp
+@@ -84,6 +84,13 @@
+   m_measureCached = false;
+ }
+ 
++void Label::setTabWidth(int columns) {
++  if (m_textNode->font().tabWidth != columns) {
++    m_textNode->setTabWidth(columns);
++    markLayoutDirty();
++  }
++}
++
+ void Label::setColor(const ColorSpec& color) {
+   m_color = color;
+   applyPalette();
+--- a/lib/render/text/cairo_text_renderer.h
++++ b/lib/render/text/cairo_text_renderer.h
+@@ -160,17 +160,17 @@
+ 
+   // A very tall text block can exceed the backend texture limit (typically
+   // 4096 or 8192). We slice the Pango layout into N vertically-stacked tiles,
+-  // each its own texture sized within that limit. draw() emits one quad per tile;
+-  // tiles abut on exact buffer-pixel boundaries so there is no visible seam.
++  // each its own texture sized within that limit. Wide lines also tile horizontally.
+   struct Tile {
+     TextureHandle texture;
++    int pixelWidth = 0;
+     int pixelHeight = 0;  // raster pixels
++    int pixelXOffset = 0;
+     int pixelYOffset = 0; // from top of full layout, in raster pixels
+   };
+ 
+   struct CacheEntry {
+     std::vector<Tile> tiles;
+-    int pixelWidth = 0;   // total raster surface pixel width
+     int pixelHeight = 0;  // total raster surface pixel height (sum of tiles)
+     float baselinePx = 0; // baseline from top of full layout, in raster pixels
+     float inkOffsetX = 0; // raster px from surface left to logical text origin
+--- a/lib/render/text/cairo_text_renderer.cpp
++++ b/lib/render/text/cairo_text_renderer.cpp
+@@ -71,6 +71,7 @@
+     std::size_t seed = std::hash<std::string>{}(font.family);
+     hashCombine(seed, std::hash<int>{}(static_cast<int>(font.weight)));
+     hashCombine(seed, std::hash<std::string>{}(font.features));
++    hashCombine(seed, std::hash<int>{}(font.tabWidth));
+     return seed;
+   }
+ 
+@@ -399,6 +400,15 @@
+ 
+   PangoFontDescription* desc = newFontDescription(font, std::max(1.0F, fontSize * contentScale));
+   pango_layout_set_font_description(layout, desc);
++  if (font.tabWidth > 0) {
++    auto* metrics = pango_context_get_metrics(m_pangoContext, desc, nullptr);
++    auto* tabs = pango_tab_array_new(1, FALSE);
++    pango_tab_array_set_tab(tabs, 0, PANGO_TAB_LEFT,
++                           pango_font_metrics_get_approximate_digit_width(metrics) * font.tabWidth);
++    pango_layout_set_tabs(layout, tabs);
++    pango_tab_array_free(tabs);
++    pango_font_metrics_unref(metrics);
++  }
+   pango_font_description_free(desc);
+ 
+   if (useMarkup) {
+@@ -683,6 +693,8 @@
+     }
+     auto* runNode = line->runs;
+     int runX = 0;
++    int glyphIndex = 0;
++    int glyphX = 0;
+     while (offsetIndex < byteOffsets.size()) {
+       const auto index = static_cast<int>(std::min(byteOffsets[offsetIndex], text.size()));
+       if (index >= nextStart) {
+@@ -697,14 +709,25 @@
+           auto* run = static_cast<PangoLayoutRun*>(runNode->data);
+           const auto& item = *run->item;
+           if (lineIndex < item.offset + item.length) {
+-            int x = 0;
+-            pango_glyph_string_index_to_x(run->glyphs, text.data() + item.offset, item.length,
+-                                          &run->item->analysis, lineIndex - item.offset, FALSE, &x);
+-            cursor.x += x;
++            const int relative = lineIndex - item.offset;
++            const auto* glyphs = run->glyphs;
++            while (glyphIndex < glyphs->num_glyphs && glyphs->log_clusters[glyphIndex] < relative) {
++              glyphX += glyphs->glyphs[glyphIndex++].geometry.width;
++            }
++            if (glyphIndex < glyphs->num_glyphs && glyphs->log_clusters[glyphIndex] == relative) {
++              cursor.x += glyphX;
++            } else {
++              int x = 0;
++              pango_glyph_string_index_to_x(run->glyphs, text.data() + item.offset, item.length,
++                                            &run->item->analysis, relative, FALSE, &x);
++              cursor.x += x;
++            }
+             break;
+           }
+           runX += pango_glyph_string_get_width(run->glyphs);
+           runNode = runNode->next;
++          glyphIndex = 0;
++          glyphX = 0;
+         }
+         cursor.x += runX;
+       }
+@@ -804,17 +827,10 @@
+   if (m_glMaxTextureSize <= 0) {
+     m_glMaxTextureSize = 2048; // conservative fallback
+   }
+-  const int maxTex = m_glMaxTextureSize;
+-
+-  // Width > the backend texture limit is rare (would need a single line wider
+-  // than the max). We clip rather than horizontally tile; horizontal tiling
+-  // would mean splitting glyphs across textures.
+-  if (pxWidth > maxTex) {
+-    kLog.warn("text width {}px exceeds backend texture limit {}; clipping", pxWidth, maxTex);
+-    pxWidth = maxTex;
+-  }
++  // Cairo image surfaces can impose a lower dimension limit than the GPU.
++  const int maxTex = std::min(m_glMaxTextureSize, 8192);
+ 
+-  entry.pixelWidth = pxWidth;
++  const bool wideLayout = pxWidth > maxTex;
+   entry.pixelHeight = pxHeight;
+   entry.tiles.clear();
+   entry.bytes = 0;
+@@ -835,6 +851,7 @@
+   struct TilePlan {
+     int yTopPx = 0;
+     int heightPx = 0;
++    int widthPx = 1;
+     std::vector<LineSlot> lines;
+   };
+ 
+@@ -845,15 +862,18 @@
+ 
+     PangoLayoutIter* iter = pango_layout_get_iter(layout);
+     do {
+-      PangoRectangle logical;
+-      pango_layout_iter_get_line_extents(iter, nullptr, &logical);
++      PangoRectangle ink, logical;
++      pango_layout_iter_get_line_extents(iter, &ink, &logical);
+       const int lineTopPx = logical.y / PANGO_SCALE + extraTopPx;
+       const int lineBottomPx = (logical.y + logical.height + PANGO_SCALE - 1) / PANGO_SCALE + extraTopPx;
+       const int lineBaselinePx = pango_layout_iter_get_baseline(iter) / PANGO_SCALE + extraTopPx;
+ 
+       // If adding this line would push the current tile past maxTex, close
+       // the current tile and start a new one at this line's top.
+-      if (!current.lines.empty() && (lineBottomPx - current.yTopPx) > maxTex) {
++      const int lineRight = (ink.x + ink.width + PANGO_SCALE - 1) / PANGO_SCALE - blockLeftPx + extraLeftPx;
++      const int lineWidth = wideLayout ? std::clamp(lineRight + 1, 1, pxWidth) : pxWidth;
++      const bool splitWide = wideLayout && (lineWidth > maxTex || current.widthPx > maxTex);
++      if (!current.lines.empty() && ((lineBottomPx - current.yTopPx) > maxTex || splitWide)) {
+         plan.push_back(std::move(current));
+         current = TilePlan{};
+         current.yTopPx = lineTopPx;
+@@ -865,6 +885,7 @@
+       slot.yTopPx = lineTopPx;
+       slot.baselinePx = lineBaselinePx;
+       current.lines.push_back(slot);
++      current.widthPx = std::max(current.widthPx, lineWidth);
+     } while (pango_layout_iter_next_line(iter));
+     pango_layout_iter_free(iter);
+ 
+@@ -894,14 +915,17 @@
+   // Untinted path: CAIRO_FORMAT_ARGB32 with `color` baked in, BGRA->RGBA
+   // swizzle, RGBA upload. Used for COLR color emoji.
+   const int bytesPerPixel = tinted ? 1 : 4;
+-  const int tightRowBytes = pxWidth * bytesPerPixel;
+   std::vector<unsigned char> tight;
+ 
+-  for (const auto& tilePlan : plan) {
++  const auto rasterizeTile = [&](const TilePlan& tilePlan, int tileX, int tileW) {
+     const int tileH = tilePlan.heightPx;
+-
++    const int tightRowBytes = tileW * bytesPerPixel;
+     const cairo_format_t fmt = tinted ? CAIRO_FORMAT_A8 : CAIRO_FORMAT_ARGB32;
+-    cairo_surface_t* surface = cairo_image_surface_create(fmt, pxWidth, tileH);
++    cairo_surface_t* surface = cairo_image_surface_create(fmt, tileW, tileH);
++    if (cairo_surface_status(surface) != CAIRO_STATUS_SUCCESS) {
++      cairo_surface_destroy(surface);
++      return false;
++    }
+     cairo_t* cr = cairo_create(surface);
+     cairo_set_operator(cr, CAIRO_OPERATOR_CLEAR);
+     cairo_paint(cr);
+@@ -919,7 +943,7 @@
+     for (const auto& ls : tilePlan.lines) {
+       const auto baselineInTile = static_cast<double>(ls.baselinePx - tilePlan.yTopPx);
+       cairo_save(cr);
+-      cairo_translate(cr, static_cast<double>(ls.xLeftPx - blockLeftPx + extraLeftPx), baselineInTile);
++      cairo_translate(cr, static_cast<double>(ls.xLeftPx - blockLeftPx + extraLeftPx - tileX), baselineInTile);
+       pango_cairo_show_layout_line(cr, ls.line);
+       cairo_restore(cr);
+     }
+@@ -930,7 +954,7 @@
+     const int stride = cairo_image_surface_get_stride(surface);
+     unsigned char* data = cairo_image_surface_get_data(surface);
+     if (!tinted) {
+-      swizzleBgraToRgba(data, pxWidth, tileH, stride);
++      swizzleBgraToRgba(data, tileW, tileH, stride);
+     }
+ 
+     // Repack tightly because the backend upload path expects contiguous rows.
+@@ -941,31 +965,39 @@
+     cairo_surface_destroy(surface);
+ 
+     if (m_textureManager == nullptr) {
+-      entry.tiles.clear();
+-      entry.bytes = 0;
+-      entry.metrics = metricsFromLayout(contentScale, layout);
+-      return;
++      return false;
+     }
+ 
+     TextureHandle texture = m_textureManager->loadFromPixels(
+-        tight.data(), pxWidth, tileH, tinted ? TextureDataFormat::Alpha : TextureDataFormat::Rgba, TextureFilter::Linear
++        tight.data(), tileW, tileH, tinted ? TextureDataFormat::Alpha : TextureDataFormat::Rgba, TextureFilter::Linear
+     );
+     if (texture.id == 0) {
+-      for (auto& tile : entry.tiles) {
+-        m_textureManager->unload(tile.texture);
+-      }
+-      entry.tiles.clear();
+-      entry.bytes = 0;
+-      entry.metrics = metricsFromLayout(contentScale, layout);
+-      return;
++      return false;
+     }
+ 
+     Tile tile;
+     tile.texture = texture;
++    tile.pixelWidth = tileW;
+     tile.pixelHeight = tileH;
++    tile.pixelXOffset = tileX;
+     tile.pixelYOffset = tilePlan.yTopPx;
+     entry.tiles.push_back(tile);
+     entry.bytes += static_cast<std::size_t>(tightRowBytes) * static_cast<std::size_t>(tileH);
++    return true;
++  };
++
++  for (const auto& tilePlan : plan) {
++    for (int x = 0; x < tilePlan.widthPx; x += maxTex) {
++      if (!rasterizeTile(tilePlan, x, std::min(maxTex, tilePlan.widthPx - x))) {
++        for (auto& tile : entry.tiles) {
++          m_textureManager->unload(tile.texture);
++        }
++        entry.tiles.clear();
++        entry.bytes = 0;
++        entry.metrics = metricsFromLayout(contentScale, layout);
++        return;
++      }
++    }
+   }
+ 
+   entry.metrics = metricsFromLayout(contentScale, layout);
+@@ -1041,7 +1073,7 @@
+ 
+   PangoLayout* layout =
+       buildLayout(contentScale, text, fontSize, font, maxWidth * contentScale, maxLines, align, ellipsize, useMarkup);
+-  const bool tinted = !containsColorGlyph(layout);
++  const bool tinted = !useMarkup && !containsColorGlyph(layout);
+   if (tinted) {
+     key.colorRgba = 0U;
+   }
+@@ -1096,7 +1128,6 @@
+   }
+ 
+   const float invScale = 1.0F / contentScale;
+-  const float quadW = static_cast<float>(entry->pixelWidth) * invScale;
+   const float baselineLocal = entry->baselinePx * invScale;
+ 
+   // Translate the quad so that `baselineY` (local) lines up with the raster
+@@ -1119,14 +1150,13 @@
+     baseWorld.m[7] = snapToBufferPixel(baseWorld.m[7], pixelScaleY);
+   }
+ 
+-  // Emit one quad per tile. Tiles share the same X/width and abut on exact
+-  // buffer-pixel boundaries (pixelYOffset is an integer number of raster
+-  // pixels), so there is no seam between adjacent tiles even at fractional
+-  // content scales.
++  // Emit one quad per tile, with edges at exact raster-pixel boundaries.
+   for (const auto& tile : entry->tiles) {
++    const float quadW = static_cast<float>(tile.pixelWidth) * invScale;
++    const float tileXLocal = static_cast<float>(tile.pixelXOffset) * invScale;
+     const float tileYLocal = static_cast<float>(tile.pixelYOffset) * invScale;
+     const float tileH = static_cast<float>(tile.pixelHeight) * invScale;
+-    const Mat3 tileWorld = baseWorld * Mat3::translation(0.0F, tileYLocal);
++    const Mat3 tileWorld = baseWorld * Mat3::translation(tileXLocal, tileYLocal);
+     if (entry->tinted) {
+       m_backend->drawGlyph(
+           RenderGlyphDraw{

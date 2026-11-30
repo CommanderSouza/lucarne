@@ -1,0 +1,445 @@
+#include "editor.h"
+
+#include "core/deferred_call.h"
+#include "core/input/key_modifiers.h"
+#include "core/input/key_symbols.h"
+#include "cursor-shape-v1-client-protocol.h"
+#include "text_tools.h"
+#include "ui/builders.h"
+#include "ui/controls/input.h"
+#include "ui/controls/select_dropdown_popup.h"
+
+#include <algorithm>
+#include <chrono>
+#include <cmath>
+#include <linux/input-event-codes.h>
+
+namespace lucarne {
+namespace {
+constexpr float tabHeight = Style::controlHeightSm;
+constexpr float tabWidth = 144.0F;
+constexpr float tabPitch = tabWidth + Style::spaceXs;
+constexpr float dragThreshold = 8.0F;
+constexpr float dragEdge = 14.0F;
+
+auto tabButton(Button** out, std::string glyph, std::function<void()> click) {
+  return ui::button({.out = out, .glyph = std::move(glyph), .glyphSize = Style::baseGlyphSize * 0.85F,
+                     .controlHeight = tabHeight, .variant = ButtonVariant::Ghost, .minWidth = tabHeight,
+                     .onClick = std::move(click)});
+}
+} // namespace
+
+void Editor::buildTabs() {
+  auto header = ui::box({.out = &m_tabHeader, .fill = colorSpecFromRole(ColorRole::SurfaceContainerLow)});
+  header->addChild(tabButton(&m_tabBack, "chevron-left", [this] { stepTab(-1); }));
+  header->addChild(tabButton(&m_tabForward, "chevron-right", [this] { stepTab(1); }));
+  header->addChild(tabButton(&m_tabAdd, "plus", [this] { activate(Action::New); }));
+  auto clip = ui::box({.out = &m_tabClip, .fill = clearColorSpec()});
+  clip->setClipChildren(true);
+  header->addChild(std::move(clip));
+  auto marker = ui::box({.out = &m_tabDropMarker, .fill = colorSpecFromRole(ColorRole::Primary),
+                         .radius = 1.5F, .visible = false});
+  marker->setHitTestVisible(false);
+  marker->setZIndex(2);
+  header->addChild(std::move(marker));
+  auto ghost = ui::row({.out = &m_tabGhost, .align = FlexAlign::Center, .paddingH = Style::spaceSm,
+                        .fill = colorSpecFromRole(ColorRole::SurfaceContainerHighest), .styleRadius = Style::radiusMd,
+                        .border = colorSpecFromRole(ColorRole::OutlineVariant), .opacity = 0.94F, .visible = false},
+      ui::label({.out = &m_tabGhostLabel, .fontSize = Style::fontSizeCaption,
+                 .color = colorSpecFromRole(ColorRole::OnSurface), .maxLines = 1, .ellipsize = TextEllipsize::Middle}));
+  ghost->setHitTestVisible(false);
+  ghost->setZIndex(1);
+  header->addChild(std::move(ghost));
+  m_root->addChild(std::move(header));
+}
+
+void Editor::layoutTabs(float width) {
+  auto& renderer = m_surface.renderTarget().renderer();
+  const float edge = Style::spaceSm, gap = Style::spaceXs;
+  const float height = tabHeight + 2 * edge;
+  m_tabHeader->arrange(renderer, {0, 0, width, height});
+  const float available = width - 2 * edge - tabHeight - gap;
+  const bool overflow = tabWidth * m_tabs.size() + gap * (m_tabs.size() - 1) > available;
+  const float x = edge + (overflow ? tabHeight + gap : 0.0F);
+  const float contentWidth = std::max(tabWidth, available - (overflow ? 2 * (tabHeight + gap) : 0.0F));
+  const auto tabsVisible = std::max<std::size_t>(1, static_cast<std::size_t>((contentWidth + gap) / (tabWidth + gap)));
+  if (!m_tabDrag || !m_tabDrag->moving) {
+    if (m_selected < m_tabOffset) {
+      m_tabOffset = m_selected;
+    } else if (m_selected >= m_tabOffset + tabsVisible) {
+      m_tabOffset = m_selected + 1 - tabsVisible;
+    }
+  }
+  m_tabOffset = std::min(m_tabOffset, m_tabs.size() > tabsVisible ? m_tabs.size() - tabsVisible : 0);
+  m_visibleTabs = std::min(tabsVisible, m_tabs.size());
+  const float occupied = m_visibleTabs * tabPitch - gap;
+  m_tabClip->arrange(renderer, {x, edge, occupied, tabHeight});
+  for (std::size_t index = 0; index < m_tabs.size(); ++index) {
+    auto& tab = *m_tabs[index];
+    const bool show = index >= m_tabOffset && index < m_tabOffset + tabsVisible;
+    tab.labelBox->setVisible(show);
+    if (!show) {
+      continue;
+    }
+    tab.labelBox->arrange(renderer, {static_cast<float>(index - m_tabOffset) * tabPitch, 0, tabWidth, tabHeight});
+    tab.select->arrange(renderer, {0, 0, tabWidth - tabHeight, tabHeight});
+    tab.label->setMaxWidth(tabWidth - tabHeight - 2 * edge);
+    tab.label->measure(renderer);
+    tab.label->arrange(renderer, {edge, (tabHeight - tab.label->height()) / 2, tab.label->maxWidth(), tab.label->height()});
+    tab.close->arrange(renderer, {tabWidth - tabHeight, 0, tabHeight, tabHeight});
+  }
+  m_tabBack->setVisible(overflow);
+  m_tabForward->setVisible(overflow);
+  if (overflow) {
+    m_tabBack->arrange(renderer, {edge, edge, tabHeight, tabHeight});
+    m_tabForward->arrange(renderer, {x + occupied + gap, edge, tabHeight, tabHeight});
+  }
+  m_tabAdd->arrange(renderer, {x + occupied + gap + (overflow ? tabHeight + gap : 0.0F), edge, tabHeight, tabHeight});
+  const bool dragging = m_tabDrag && m_tabDrag->moving && m_tabHeader->containsScenePoint(m_tabDrag->x, m_tabDrag->y);
+  m_tabGhost->setVisible(dragging);
+  m_tabDropMarker->setVisible(dragging);
+  if (dragging) {
+    const auto slot = tabDropSlot(m_tabDrag->x);
+    const float markerX = std::clamp(x + static_cast<float>(slot - m_tabOffset) * tabPitch - gap / 2,
+                                      x - gap / 2, x + occupied + gap / 2);
+    m_tabDropMarker->arrange(renderer, {markerX - 1.5F, 0, 3.0F, height});
+    const float ghostX = std::clamp(m_tabDrag->x - m_tabDrag->gripX, 0.0F, std::max(0.0F, width - tabWidth));
+    m_tabGhost->arrange(renderer, {ghostX, edge + 3.0F, tabWidth, tabHeight});
+  }
+}
+
+std::size_t Editor::tabDropSlot(float x) const {
+  const float fromLeft = x - m_tabClip->x();
+  const auto slot = static_cast<int>(std::floor((fromLeft + tabPitch - tabWidth / 2) / tabPitch));
+  return m_tabOffset + std::clamp(slot, 0, static_cast<int>(m_visibleTabs));
+}
+
+int Editor::tabDragScrollDirection() const {
+  if (!m_tabDrag || !m_tabDrag->moving || !m_tabHeader->containsScenePoint(m_tabDrag->x, m_tabDrag->y)) {
+    return 0;
+  }
+  if (m_tabDrag->x < m_tabClip->x() + dragEdge && m_tabOffset > 0) {
+    return -1;
+  }
+  if (m_tabDrag->x > m_tabClip->x() + m_tabClip->width() - dragEdge
+      && m_tabOffset + m_visibleTabs < m_tabs.size()) {
+    return 1;
+  }
+  return 0;
+}
+
+void Editor::updateTabDrag(float x, float y) {
+  if (!m_tabDrag) {
+    return;
+  }
+  auto& drag = *m_tabDrag;
+  drag.x = x;
+  drag.y = y;
+  if (!drag.moving && m_tabs.size() > 1
+      && std::max(std::abs(x - drag.startX), std::abs(y - drag.startY)) >= dragThreshold) {
+    drag.moving = true;
+    drag.source->labelBox->setOpacity(0.45F);
+    drag.source->select->setCursorShape(WP_CURSOR_SHAPE_DEVICE_V1_SHAPE_GRABBING);
+    m_tabGhostLabel->setText(tabTitle(*drag.source));
+  }
+  if (!drag.moving) {
+    return;
+  }
+  if (!tabDragScrollDirection()) {
+    m_tabDragScroll.stop();
+  } else if (!m_tabDragScroll.active()) {
+    m_tabDragScroll.startRepeating(std::chrono::milliseconds(180), [this] {
+      if (const auto direction = tabDragScrollDirection()) {
+        m_tabOffset = static_cast<std::size_t>(static_cast<int>(m_tabOffset) + direction);
+        m_surface.requestLayout();
+      } else {
+        m_tabDragScroll.stop();
+      }
+    });
+  }
+  m_surface.requestLayout();
+}
+
+void Editor::cancelTabDrag() {
+  if (m_tabDrag) {
+    m_tabDrag->source->labelBox->setOpacity(1.0F);
+    m_tabDrag->source->select->setCursorShape(WP_CURSOR_SHAPE_DEVICE_V1_SHAPE_GRAB);
+    m_tabDrag.reset();
+    m_tabDragScroll.stop();
+    m_surface.requestLayout();
+  }
+}
+
+void Editor::finishTabDrag(float x, float y, bool insideTab) {
+  if (!m_tabDrag) {
+    return;
+  }
+  const auto drag = *m_tabDrag;
+  cancelTabDrag();
+  if (m_working || m_chooser) {
+    return;
+  }
+  const auto source = std::ranges::find_if(m_tabs, [&drag](const auto& item) { return item.get() == drag.source; });
+  if (!drag.moving) {
+    if (insideTab) {
+      selectTab(source - m_tabs.begin());
+    }
+    return;
+  }
+  if (!m_tabHeader->containsScenePoint(x, y)) {
+    return;
+  }
+  auto* active = &tab();
+  const auto destination = m_tabs.begin() + tabDropSlot(x);
+  if (destination < source) {
+    std::rotate(destination, source, source + 1);
+  } else if (destination > source + 1) {
+    std::rotate(source, source + 1, destination);
+  } else {
+    return;
+  }
+  m_selected = std::ranges::find_if(m_tabs, [active](const auto& item) { return item.get() == active; }) - m_tabs.begin();
+  queueSession();
+}
+
+std::string Editor::tabTitle(const Tab& tab) const {
+  std::string title = "Untitled";
+  if (!tab.state.document.path.empty()) {
+    const std::unique_ptr<char, decltype(&g_free)> name(
+        g_filename_display_basename(tab.state.document.path.c_str()), g_free);
+    title = name.get();
+  }
+  return tab.state.dirty() ? "●  " + title : title;
+}
+
+void Editor::refreshTab(Tab& tab) {
+  const bool selected = m_tabs[m_selected].get() == &tab;
+  tab.labelBox->setFill(colorSpecFromRole(selected ? ColorRole::Primary : ColorRole::SurfaceContainerLow));
+  tab.label->setColor(colorSpecFromRole(selected ? ColorRole::OnPrimary : ColorRole::OnSurfaceVariant));
+  tab.label->setText(tabTitle(tab));
+  tab.close->setVariant(selected ? ButtonVariant::Primary : ButtonVariant::Ghost);
+}
+
+void Editor::addTab(TabState state) {
+  auto next = std::make_unique<Tab>();
+  auto* tab = next.get();
+  tab->state = std::move(state);
+  auto box = ui::box({.out = &tab->labelBox, .styleRadius = Style::radiusMd});
+  box->addChild(ui::inputArea({
+      .out = &tab->select, .acceptedButtons = InputArea::buttonMask(BTN_LEFT),
+      .cursorShape = WP_CURSOR_SHAPE_DEVICE_V1_SHAPE_GRAB,
+      .onPress = [this, tab](const InputArea::PointerData& event) {
+        if (event.button != BTN_LEFT) {
+          return;
+        }
+        if (event.pressed && m_sessionReady && !m_working && !m_chooser) {
+          m_tabDrag = TabDrag{tab, event.sceneX, event.sceneY, event.localX, event.sceneX, event.sceneY};
+        } else if (!event.pressed && m_tabDrag && m_tabDrag->source == tab) {
+          finishTabDrag(event.sceneX, event.sceneY, tab->select->containsScenePoint(event.sceneX, event.sceneY));
+        }
+      },
+      .configure = [this](InputArea& area) { area.setOnCancel([this] { cancelTabDrag(); }); }}));
+  auto label = ui::label({.out = &tab->label, .fontSize = Style::fontSizeCaption, .maxLines = 1,
+                           .ellipsize = TextEllipsize::Middle});
+  label->setHitTestVisible(false);
+  box->addChild(std::move(label));
+  box->addChild(tabButton(&tab->close, "x", [this, tab] {
+    const std::weak_ptr<int> lifetime = m_lifetime;
+    DeferredCall::callLater([this, tab, lifetime] {
+      if (!lifetime.expired()) {
+        closeTab(tab);
+      }
+    });
+  }));
+  m_tabClip->addChild(std::move(box));
+
+  auto input = std::make_unique<Input>();
+  tab->input = input.get();
+  input->setMultiline(true);
+  input->setHorizontalPadding(Style::spaceSm);
+  input->setFrameVisible(false);
+  input->setLineEnding(tab->state.document.lineEnding);
+  input->setHighlight([tab](std::string_view value) {
+    const auto choice = tab->state.options.language;
+    return syntaxMarkup(choice == Language::Auto ? languageFor(tab->state.document.path) : choice, value);
+  });
+  configureTab(*tab);
+  input->setValue(tab->state.document.text);
+  input->selectRange(tab->state.anchor, tab->state.cursor);
+  input->restoreDocumentScroll(tab->state.scrollX, tab->state.scrollY);
+  input->setOnKeyEvent([this, tab](std::uint32_t sym, std::uint32_t mods) { return indentKey(*tab, sym, mods); });
+  input->setOnChange([this, tab](const std::string& text) {
+    tab->state.document.text = text;
+    if (!m_working) {
+      setStatus("");
+    }
+    sync();
+    updatePanel();
+    updateSearch(false);
+    queueSession();
+  });
+  input->setOnViewChanged([this] {
+    queueSession();
+    m_surface.requestLayout();
+  });
+  m_editorLayer->addChild(std::move(input));
+  m_tabs.push_back(std::move(next));
+  selectTab(m_tabs.size() - 1);
+}
+
+void Editor::configureTab(Tab& tab) {
+  tab.input->setFontFamily(m_view.font);
+  tab.input->setFontSize(m_view.fontSize);
+  tab.input->setWrap(m_view.wrap);
+  tab.input->setMarginColumn(m_view.showMargin ? m_view.marginColumn : 0);
+  tab.input->setTabWidth(tab.state.options.tabWidth);
+}
+
+void Editor::selectTab(std::size_t index) {
+  cancelTabDrag();
+  if (index >= m_tabs.size()) {
+    return;
+  }
+  m_dropdown->closeSelectDropdown();
+  if (m_editor && index != m_selected) {
+    const auto [x, y] = m_editor->documentScroll();
+    tab().state.scrollX = x;
+    tab().state.scrollY = y;
+  }
+  m_dispatcher.setFocus(nullptr);
+  m_selected = index;
+  m_editor = tab().input;
+  for (const auto& entry : m_tabs) {
+    entry->input->setVisible(entry.get() == &tab());
+    refreshTab(*entry);
+  }
+  m_editor->setEnabled(m_sessionReady && !m_opening && !m_chooser);
+  setStatus("");
+  focusEditor();
+  m_editor->restoreDocumentScroll(tab().state.scrollX, tab().state.scrollY);
+  sync();
+  updatePanel();
+  updateSearch(false);
+  queueSession();
+}
+
+void Editor::stepTab(int delta) {
+  if (m_working || m_chooser || !m_sessionReady || m_tabs.size() <= 1) {
+    return;
+  }
+  const auto count = static_cast<int>(m_tabs.size());
+  selectTab((static_cast<int>(m_selected) + delta + count) % count);
+}
+
+void Editor::closeTab(Tab* tab) {
+  if (m_working || m_chooser || !m_sessionReady || m_dialogShade->visible()) {
+    return;
+  }
+  const auto position = std::ranges::find_if(m_tabs, [tab](const auto& item) { return item.get() == tab; });
+  if (position != m_tabs.end()) {
+    const auto index = static_cast<std::size_t>(position - m_tabs.begin());
+    if (tab->state.dirty()) {
+      selectTab(index);
+      activate(Action::Close);
+    } else {
+      removeTab(index);
+    }
+  }
+}
+
+void Editor::removeTab(std::size_t index) {
+  cancelTabDrag();
+  const auto [x, y] = m_editor->documentScroll();
+  tab().state.scrollX = x;
+  tab().state.scrollY = y;
+  m_dispatcher.setFocus(nullptr);
+  m_tabClip->removeChild(m_tabs[index]->labelBox);
+  m_editorLayer->removeChild(m_tabs[index]->input);
+  m_editor = nullptr;
+  m_tabs.erase(m_tabs.begin() + index);
+  if (m_tabs.empty()) {
+    addTab();
+  } else {
+    if (index < m_selected) {
+      --m_selected;
+    }
+    selectTab(std::min(m_selected, m_tabs.size() - 1));
+  }
+}
+
+void Editor::setDocument(Document document) {
+  TabState state;
+  state.savedText = document.text;
+  state.savedBom = document.bom;
+  state.document = std::move(document);
+  if (m_tabs.size() == 1 && !dirty() && tab().state.document.path.empty()) {
+    m_dropdown->closeSelectDropdown();
+    tab().state = std::move(state);
+    m_editor->setLineEnding(tab().state.document.lineEnding);
+    m_editor->refreshHighlight();
+    m_editor->setValue(tab().state.document.text);
+    m_editor->selectRange(0, 0);
+    configureTab(tab());
+    m_editor->restoreDocumentScroll(0, 0);
+    sync();
+    updatePanel();
+    updateSearch(false);
+  } else {
+    addTab(std::move(state));
+  }
+  queueSession();
+}
+
+void Editor::queueSession() {
+  if (m_sessionReady && !m_sessionTimer.active()) {
+    m_sessionTimer.start(std::chrono::milliseconds(650), [this] { persistSession(); });
+  }
+}
+
+void Editor::persistSession() {
+  SessionData data{.tabs = {}, .recent = m_recent, .view = m_view, .selected = m_selected};
+  data.tabs.reserve(m_tabs.size());
+  for (const auto& tab : m_tabs) {
+    data.tabs.push_back(tab->state);
+    auto& state = data.tabs.back();
+    if (!tab->input->composing()) {
+      state.cursor = tab->input->cursorOffset();
+      state.anchor = tab->input->anchorOffset();
+    }
+    const auto [x, y] = tab->input->documentScroll();
+    state.scrollX = x;
+    state.scrollY = y;
+  }
+  m_session->queue(std::move(data));
+}
+
+void Editor::quit() {
+  m_dispatcher.setFocus(nullptr);
+  m_sessionTimer.stop();
+  persistSession();
+  const auto checkpoint = m_session->flush();
+  if (!checkpoint && std::ranges::any_of(m_tabs, [](const auto& item) { return item->state.dirty(); })) {
+    showDialog("Could not save the session", "Save your changed tabs before quitting, or quit without recovering them.",
+               {}, {"Quit Without Recovery", [this] {
+                 m_sessionReady = false;
+                 m_surface.close();
+               }});
+    return;
+  }
+  m_sessionReady = false;
+  m_surface.close();
+}
+
+void Editor::remember(const std::filesystem::path& path) {
+  std::erase(m_recent, path);
+  m_recent.insert(m_recent.begin(), path);
+  if (m_recent.size() > maxRecents) {
+    m_recent.resize(maxRecents);
+  }
+  if (m_panel == Panel::Recents) {
+    refreshRecents();
+  }
+  queueSession();
+}
+
+} // namespace lucarne
