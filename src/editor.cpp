@@ -150,19 +150,19 @@ void Editor::buildScene() {
       {.id = static_cast<int>(Action::Rename), .label = "Rename Tab", .glyph = "pencil", .shortcut = "F2"},
       {.id = static_cast<int>(Action::Open), .label = "Open…", .glyph = "folder-open", .shortcut = "Ctrl+O"},
       {.id = static_cast<int>(Action::Save), .label = "Save", .glyph = "device-floppy", .shortcut = "Ctrl+S"},
-      {.id = static_cast<int>(Action::SaveAs), .label = "Save As…", .shortcut = "Ctrl+Shift+S"},
+      {.id = static_cast<int>(Action::SaveAs), .label = "Save As…", .glyph = "file-export", .shortcut = "Ctrl+Shift+S"},
       {.label = "", .separator = true},
       {.id = static_cast<int>(Action::Undo), .label = "Undo", .glyph = "arrow-back-up", .shortcut = "Ctrl+Z"},
       {.id = static_cast<int>(Action::Redo), .label = "Redo", .glyph = "arrow-forward-up", .shortcut = "Ctrl+Shift+Z"},
       {.label = "", .separator = true},
       {.id = static_cast<int>(Action::Find), .label = "Find", .glyph = "search", .shortcut = "Ctrl+F"},
-      {.id = static_cast<int>(Action::Replace), .label = "Find and Replace", .shortcut = "Ctrl+H"},
+      {.id = static_cast<int>(Action::Replace), .label = "Find and Replace", .glyph = "replace", .shortcut = "Ctrl+H"},
       {.id = static_cast<int>(Action::Info), .label = "Document Info", .glyph = "info-circle"},
       {.id = static_cast<int>(Action::Preferences), .label = "Preferences", .glyph = "settings", .shortcut = "Ctrl+,"},
       {.id = static_cast<int>(Action::Recents), .label = "Recent Documents", .glyph = "history", .shortcut = "Ctrl+Shift+O"},
       {.label = "", .separator = true},
       {.id = static_cast<int>(Action::Close), .label = "Close Tab", .glyph = "x", .shortcut = "Ctrl+W"},
-      {.id = static_cast<int>(Action::Quit), .label = "Quit", .shortcut = "Ctrl+Q"},
+      {.id = static_cast<int>(Action::Quit), .label = "Quit", .glyph = "logout", .shortcut = "Ctrl+Q"},
   });
   menu->setOnActivate([this](const ContextMenuControlEntry& entry) {
     setMenu(false);
