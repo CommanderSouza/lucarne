@@ -6,6 +6,7 @@
 #include "cursor-shape-v1-client-protocol.h"
 #include "text_tools.h"
 #include "ui/builders.h"
+#include "ui/controls/button.h"
 #include "ui/controls/input.h"
 #include "ui/controls/select_dropdown_popup.h"
 
@@ -313,12 +314,19 @@ void Editor::finishRename(bool keep) {
 
 void Editor::refreshTab(Tab& tab) {
   const bool selected = m_tabs[m_selected].get() == &tab;
-  // A soft tonal tab, like selected items elsewhere in the family; Primary stays for main actions.
-  tab.labelBox->setFill(selected ? colorSpecFromRole(ColorRole::SurfaceContainerHigh) : clearColorSpec());
-  tab.label->setColor(colorSpecFromRole(selected ? ColorRole::OnSurface : ColorRole::OnSurfaceVariant));
+  // The selected tab is a primary pill, the same as in Luciole and Carnet.
+  tab.labelBox->setFill(selected ? colorSpecFromRole(ColorRole::Primary) : clearColorSpec());
+  tab.label->setColor(colorSpecFromRole(selected ? ColorRole::OnPrimary : ColorRole::OnSurfaceVariant));
   tab.label->setFontWeight(selected ? FontWeight::SemiBold : FontWeight::Normal);
   tab.label->setText(tabTitle(tab));
-  tab.close->setVariant(ButtonVariant::Ghost);
+  const auto ink = colorSpecFromRole(selected ? ColorRole::OnPrimary : ColorRole::OnSurfaceVariant);
+  Button::ButtonPalette palette;
+  palette.normal = {clearColorSpec(), clearColorSpec(), ink};
+  palette.hover = {colorSpecFromRole(selected ? ColorRole::OnPrimary : ColorRole::OnSurface, 0.12F), clearColorSpec(),
+                   colorSpecFromRole(selected ? ColorRole::OnPrimary : ColorRole::OnSurface)};
+  palette.pressed = palette.hover;
+  palette.disabled = palette.normal;
+  tab.close->setCustomPalette(palette);
   tab.close->setOpacity(selected ? 1.0F : 0.7F);
 }
 
