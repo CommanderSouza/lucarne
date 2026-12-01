@@ -66,7 +66,7 @@ private:
 
   void buildScene();
   void buildTabs();
-  void layoutTabs(float width);
+  void layoutTabs(float width, float top);
   void updateTabDrag(float x, float y);
   void finishTabDrag(float x, float y, bool insideTab);
   void cancelTabDrag();

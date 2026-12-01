@@ -23,11 +23,11 @@ namespace {
 constexpr float headerHeight = Style::controlHeightSm + 2 * Style::spaceSm;
 constexpr float menuWidth = 226.0F;
 
-std::unique_ptr<Button> toolbarButton(Button** out, std::string glyph, std::string text,
+std::unique_ptr<Button> toolbarButton(Button** out, std::string glyph, std::string text, std::string tooltip,
                                       std::function<void()> click) {
   return ui::button({.out = out, .text = std::move(text), .glyph = std::move(glyph), .glyphSize = Style::baseGlyphSize,
                      .controlHeight = Style::controlHeightSm, .variant = ButtonVariant::Ghost,
-                     .minWidth = Style::controlHeightSm, .onClick = std::move(click)});
+                     .tooltip = std::move(tooltip), .minWidth = Style::controlHeightSm, .onClick = std::move(click)});
 }
 } // namespace
 
@@ -105,12 +105,13 @@ void Editor::buildScene() {
 
   auto header = ui::box({.out = &m_header, .fill = colorSpecFromRole(ColorRole::SurfaceContainer)});
   header->addChild(ui::row({.out = &m_headerLeft, .align = FlexAlign::Center, .gap = Style::spaceXs},
-      toolbarButton(&m_open, "folder-open", "Open", [this] { activate(Action::Open); }),
-      toolbarButton(nullptr, "history", "", [this] { activate(Action::Recents); })));
+      toolbarButton(&m_open, "folder-open", "Open", "Open a file (Ctrl+O)", [this] { activate(Action::Open); }),
+      toolbarButton(nullptr, "history", "", "Recent documents (Ctrl+Shift+O)",
+                    [this] { activate(Action::Recents); })));
   header->addChild(ui::row({.out = &m_headerRight, .align = FlexAlign::Center, .gap = Style::spaceXs},
-      toolbarButton(&m_save, "device-floppy", "Save", [this] { activate(Action::Save); }),
-      toolbarButton(nullptr, "info-circle", "", [this] { activate(Action::Info); }),
-      toolbarButton(&m_more, "dots-vertical", "", [this] { setMenu(!m_menuFrame->visible()); })));
+      toolbarButton(&m_save, "device-floppy", "Save", "Save (Ctrl+S)", [this] { activate(Action::Save); }),
+      toolbarButton(nullptr, "info-circle", "", "Document info", [this] { activate(Action::Info); }),
+      toolbarButton(&m_more, "dots-vertical", "", "Main menu", [this] { setMenu(!m_menuFrame->visible()); })));
   header->addChild(ui::label({.out = &m_title, .text = "Untitled", .fontSize = Style::fontSizeBody,
                              .fontWeight = FontWeight::SemiBold, .color = colorSpecFromRole(ColorRole::OnSurface),
                              .maxLines = 1, .textAlign = TextAlign::Center, .ellipsize = TextEllipsize::Middle}));
@@ -198,10 +199,10 @@ void Editor::layout() {
                           m_connection.outputForSurface(m_surface.wlSurface()));
   }
   m_root->arrange(renderer, {0, 0, w, h});
-  layoutTabs(w);
-  const float headerTop = m_tabHeader->height();
-  const float chromeEnd = headerTop + headerHeight;
-  m_header->arrange(renderer, {0, headerTop, w, headerHeight});
+  // Header bar on top like the rest of the family, tabs right below it.
+  m_header->arrange(renderer, {0, 0, w, headerHeight});
+  layoutTabs(w, headerHeight);
+  const float chromeEnd = headerHeight + m_tabHeader->height();
   const auto left = m_headerLeft->measure(renderer, {});
   const auto right = m_headerRight->measure(renderer, {});
   m_headerLeft->arrange(renderer, {edge, 0, left.width, headerHeight});

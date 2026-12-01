@@ -22,18 +22,18 @@ constexpr float tabPitch = tabWidth + Style::spaceXs;
 constexpr float dragThreshold = 8.0F;
 constexpr float dragEdge = 14.0F;
 
-auto tabButton(Button** out, std::string glyph, std::function<void()> click) {
+auto tabButton(Button** out, std::string glyph, std::string tooltip, std::function<void()> click) {
   return ui::button({.out = out, .glyph = std::move(glyph), .glyphSize = Style::baseGlyphSize * 0.85F,
-                     .controlHeight = tabHeight, .variant = ButtonVariant::Ghost, .minWidth = tabHeight,
-                     .onClick = std::move(click)});
+                     .controlHeight = tabHeight, .variant = ButtonVariant::Ghost, .tooltip = std::move(tooltip),
+                     .minWidth = tabHeight, .onClick = std::move(click)});
 }
 } // namespace
 
 void Editor::buildTabs() {
   auto header = ui::box({.out = &m_tabHeader, .fill = colorSpecFromRole(ColorRole::SurfaceContainerLow)});
-  header->addChild(tabButton(&m_tabBack, "chevron-left", [this] { stepTab(-1); }));
-  header->addChild(tabButton(&m_tabForward, "chevron-right", [this] { stepTab(1); }));
-  header->addChild(tabButton(&m_tabAdd, "plus", [this] { activate(Action::New); }));
+  header->addChild(tabButton(&m_tabBack, "chevron-left", "Previous tab", [this] { stepTab(-1); }));
+  header->addChild(tabButton(&m_tabForward, "chevron-right", "Next tab", [this] { stepTab(1); }));
+  header->addChild(tabButton(&m_tabAdd, "plus", "New tab (Ctrl+T)", [this] { activate(Action::New); }));
   auto clip = ui::box({.out = &m_tabClip, .fill = clearColorSpec()});
   clip->setClipChildren(true);
   header->addChild(std::move(clip));
@@ -67,11 +67,11 @@ void Editor::buildTabs() {
   m_root->addChild(std::move(header));
 }
 
-void Editor::layoutTabs(float width) {
+void Editor::layoutTabs(float width, float top) {
   auto& renderer = m_surface.renderTarget().renderer();
-  const float edge = Style::spaceSm, gap = Style::spaceXs;
+  const float edge = Style::spaceXs + 2.0F, gap = Style::spaceXs;
   const float height = tabHeight + 2 * edge;
-  m_tabHeader->arrange(renderer, {0, 0, width, height});
+  m_tabHeader->arrange(renderer, {0, top, width, height});
   const float available = width - 2 * edge - tabHeight - gap;
   const bool overflow = tabWidth * m_tabs.size() + gap * (m_tabs.size() - 1) > available;
   const float x = edge + (overflow ? tabHeight + gap : 0.0F);
@@ -306,10 +306,13 @@ void Editor::finishRename(bool keep) {
 
 void Editor::refreshTab(Tab& tab) {
   const bool selected = m_tabs[m_selected].get() == &tab;
-  tab.labelBox->setFill(colorSpecFromRole(selected ? ColorRole::Primary : ColorRole::SurfaceContainerLow));
-  tab.label->setColor(colorSpecFromRole(selected ? ColorRole::OnPrimary : ColorRole::OnSurfaceVariant));
+  // A soft tonal tab, like selected items elsewhere in the family; Primary stays for main actions.
+  tab.labelBox->setFill(selected ? colorSpecFromRole(ColorRole::SurfaceContainerHigh) : clearColorSpec());
+  tab.label->setColor(colorSpecFromRole(selected ? ColorRole::OnSurface : ColorRole::OnSurfaceVariant));
+  tab.label->setFontWeight(selected ? FontWeight::SemiBold : FontWeight::Normal);
   tab.label->setText(tabTitle(tab));
-  tab.close->setVariant(selected ? ButtonVariant::Primary : ButtonVariant::Ghost);
+  tab.close->setVariant(ButtonVariant::Ghost);
+  tab.close->setOpacity(selected ? 1.0F : 0.7F);
 }
 
 void Editor::addTab(TabState state) {
@@ -353,7 +356,7 @@ void Editor::addTab(TabState state) {
                            .ellipsize = TextEllipsize::Middle});
   label->setHitTestVisible(false);
   box->addChild(std::move(label));
-  box->addChild(tabButton(&tab->close, "x", [this, tab] {
+  box->addChild(tabButton(&tab->close, "x", "Close tab (Ctrl+W)", [this, tab] {
     const std::weak_ptr<int> lifetime = m_lifetime;
     DeferredCall::callLater([this, tab, lifetime] {
       if (!lifetime.expired()) {
