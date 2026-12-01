@@ -1,0 +1,57 @@
+diff -ruN a/lib/ui/controls/input.cpp b/lib/ui/controls/input.cpp
+--- a/lib/ui/controls/input.cpp	2026-12-01 16:12:00.650475366 -0300
++++ b/lib/ui/controls/input.cpp	2026-12-01 16:12:00.663135594 -0300
+@@ -526,6 +526,35 @@
+   refreshHighlight();
+ }
+ 
++float Input::documentHeight() {
++  ensureCursorStopsFresh();
++  return contentTextHeight();
++}
++
++float Input::viewportHeight() const { return textViewportHeight(); }
++
++void Input::scrollToY(float y) {
++  ensureCursorStopsFresh();
++  m_restoredScroll.reset();
++  m_scrollOffsetY = y;
++  clampScrollOffsetY();
++  syncLabelScrollPosition();
++  markPaintDirty();
++  markLayoutDirty();
++  if (m_onViewChanged) {
++    m_onViewChanged();
++  }
++}
++
++std::pair<float, float> Input::rowAt(std::size_t byte) {
++  ensureCursorStopsFresh();
++  if (!multilineStopsValid()) {
++    return {kMultilinePadV - m_scrollOffsetY, currentLineHeight()};
++  }
++  const auto& stop = m_stopRect[stopIndexForByte(byte)];
++  return {stop.y + kMultilinePadV - m_scrollOffsetY, std::max(1.0F, stop.height)};
++}
++
+ void Input::refreshHighlight() {
+   m_highlightedText.clear();
+   m_highlightedMarkup.clear();
+diff -ruN a/lib/ui/controls/input.h b/lib/ui/controls/input.h
+--- a/lib/ui/controls/input.h	2026-12-01 16:12:00.650426348 -0300
++++ b/lib/ui/controls/input.h	2026-12-01 16:12:00.663099867 -0300
+@@ -43,6 +43,14 @@
+   void setMarginColumn(int column);
+   void setHighlight(std::function<std::string(std::string_view)> highlight);
+   void refreshHighlight();
++  // Geometry for gutters, scrollbars and line highlights, in this input's coordinates
++  // (multiline only). documentHeight and viewportHeight cover the text area; rowAt gives the
++  // top and height of the visual row that holds `byte`, after scrolling.
++  float documentHeight();
++  float viewportHeight() const;
++  float scrollY() const noexcept { return m_scrollOffsetY; }
++  void scrollToY(float y);
++  std::pair<float, float> rowAt(std::size_t byte);
+   void setOnViewChanged(std::function<void()> callback) { m_onViewChanged = std::move(callback); }
+   std::size_t cursorOffset() const noexcept { return m_cursorPos; }
+   std::size_t anchorOffset() const noexcept { return m_selectionAnchor; }

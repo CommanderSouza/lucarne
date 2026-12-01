@@ -123,6 +123,7 @@ void Editor::buildScene() {
   m_editorLayer = editorLayer.get();
   m_editorLayer->setClipChildren(true);
   m_root->addChild(std::move(editorLayer));
+  buildEditorExtras();
   buildTools();
   m_root->addChild(ui::label({.out = &m_status, .fontSize = Style::fontSizeCaption,
                              .maxLines = 2, .ellipsize = TextEllipsize::End, .visible = false}));
@@ -233,8 +234,8 @@ void Editor::layout() {
   const float sidebarWidth = m_panel == Panel::None ? 0.0F : std::clamp(w * 0.41F, minSidebarWidth, 345.0F);
   const float editorWidth = std::max(1.0F, w - sidebarWidth);
   m_editorLayer->arrange(renderer, {0, bodyTop, editorWidth, bodyHeight});
-  m_editor->arrange(renderer, {margin, edge, std::max(1.0F, editorWidth - 2 * margin),
-                                std::max(1.0F, bodyHeight - 2 * edge)});
+  layoutEditorExtras(renderer, margin, edge, std::max(1.0F, editorWidth - 2 * margin),
+                     std::max(1.0F, bodyHeight - 2 * edge));
   if (m_sidebar->visible()) {
     m_sidebar->arrange(renderer, {editorWidth, bodyTop, sidebarWidth, bodyHeight});
     auto* panel = m_panel == Panel::Info ? m_info : m_panel == Panel::Preferences ? m_preferences : m_recents;

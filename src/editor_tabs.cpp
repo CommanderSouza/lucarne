@@ -398,6 +398,7 @@ void Editor::addTab(TabState state) {
   input->setOnKeyEvent([this, tab](std::uint32_t sym, std::uint32_t mods) { return indentKey(*tab, sym, mods); });
   input->setOnChange([this, tab](const std::string& text) {
     tab->state.document.text = text;
+    m_lineStartsDirty = true;
     if (!m_working) {
       setStatus("");
     }
@@ -437,6 +438,7 @@ void Editor::selectTab(std::size_t index) {
   m_dispatcher.setFocus(nullptr);
   m_selected = index;
   m_editor = tab().input;
+  m_lineStartsDirty = true;
   for (const auto& entry : m_tabs) {
     entry->input->setVisible(entry.get() == &tab());
     refreshTab(*entry);

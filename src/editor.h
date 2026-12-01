@@ -145,6 +145,8 @@ private:
   Flex* m_headerLeft = nullptr;
   Flex* m_headerRight = nullptr;
   Input* m_editor = nullptr;
+  void layoutEditorExtras(Renderer& renderer, float x, float y, float width, float height);
+  void buildEditorExtras();
   Label* m_title = nullptr;
   Label* m_status = nullptr;
   Label* m_position = nullptr;
@@ -200,6 +202,23 @@ private:
   Stepper* m_fontSize = nullptr;
   Toggle* m_wrap = nullptr;
   Toggle* m_showMargin = nullptr;
+  Toggle* m_scrollbarToggle = nullptr;
+  Toggle* m_lineNumbersToggle = nullptr;
+  Toggle* m_highlightToggle = nullptr;
+  // Drawn over the editor: line numbers, the current line band and a scrollbar.
+  Node* m_gutter = nullptr;
+  std::vector<Label*> m_gutterLabels;
+  std::vector<std::size_t> m_lineStarts;
+  bool m_lineStartsDirty = true;
+  Box* m_lineBand = nullptr;
+  Box* m_scrollTrack = nullptr;
+  Box* m_scrollThumb = nullptr;
+  InputArea* m_scrollArea = nullptr;
+  bool m_scrollDragging = false;
+  float m_scrollGrabY = 0.0F;
+  float m_scrollGrabOffset = 0.0F;
+  float m_thumbTravel = 1.0F;
+  float m_scrollRange = 0.0F;
   Stepper* m_marginColumn = nullptr;
   Input* m_recentFilter = nullptr;
   Flex* m_recentList = nullptr;

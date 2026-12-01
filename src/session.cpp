@@ -83,7 +83,9 @@ Json snapshot(const SessionData& data) {
   const auto& view = data.view;
   return {{"version", 1}, {"selected", data.selected}, {"tabs", std::move(tabs)}, {"recent", std::move(recent)},
           {"view", {{"font", view.font}, {"fontSize", view.fontSize}, {"wrap", view.wrap},
-                    {"showMargin", view.showMargin}, {"marginColumn", view.marginColumn}}}};
+                    {"showMargin", view.showMargin}, {"marginColumn", view.marginColumn},
+                    {"scrollbar", view.scrollbar}, {"lineNumbers", view.lineNumbers},
+                    {"highlightLine", view.highlightLine}}}};
 }
 
 std::optional<TabState> readTab(const Json& entry) {
@@ -179,6 +181,9 @@ SessionData SessionStore::load() const {
     data.view.wrap = view.value("wrap", true);
     data.view.showMargin = view.value("showMargin", false);
     data.view.marginColumn = std::clamp(view.value("marginColumn", 80), 20, 240);
+    data.view.scrollbar = view.value("scrollbar", true);
+    data.view.lineNumbers = view.value("lineNumbers", false);
+    data.view.highlightLine = view.value("highlightLine", true);
     const auto selected = state.value("selected", std::size_t{});
     std::size_t index = 0;
     for (const auto& entry : state.at("tabs")) {

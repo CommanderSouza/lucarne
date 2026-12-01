@@ -28,6 +28,9 @@ struct ViewOptions {
   bool wrap = true;
   bool showMargin = false;
   int marginColumn = 80;
+  bool scrollbar = true;     // shown when the text is taller than the window
+  bool lineNumbers = false;
+  bool highlightLine = true; // the caret's row gets a soft band
 };
 
 struct TabState {

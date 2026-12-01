@@ -49,7 +49,8 @@ line endings, indentation settings and text statistics. Syntax coloring is
 automatic by filename for Markdown, configuration files, JSON, shell scripts,
 Python and C/C++; the language can also be selected per tab. Preferences let
 you choose an installed font from a dropdown and adjust its size, wrapping and
-the right-margin guide.
+the right-margin guide, and switch on a scrollbar (shown only when the text is taller than the
+window), line numbers and a highlight on the line being edited.
 
 Lucarne opens local UTF-8 text up to 256 KiB. It retains the UTF-8 BOM, existing line separators (including mixed
 endings) and the presence or absence of a final newline. Enter uses the first

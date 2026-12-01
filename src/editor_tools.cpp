@@ -240,6 +240,21 @@ void Editor::buildTools() {
     m_view.marginColumn = value;
     viewChanged();
   })));
+  layout->addChild(settingsRow("Show scrollbar", ui::toggle({.out = &m_scrollbarToggle,
+                                                            .onChange = [this, viewChanged](bool checked) {
+    m_view.scrollbar = checked;
+    viewChanged();
+  }})));
+  layout->addChild(settingsRow("Line numbers", ui::toggle({.out = &m_lineNumbersToggle,
+                                                          .onChange = [this, viewChanged](bool checked) {
+    m_view.lineNumbers = checked;
+    viewChanged();
+  }})));
+  layout->addChild(settingsRow("Highlight current line", ui::toggle({.out = &m_highlightToggle,
+                                                                    .onChange = [this, viewChanged](bool checked) {
+    m_view.highlightLine = checked;
+    viewChanged();
+  }})));
   settings.addChild(std::move(layout));
   settings.addChild(label("Colors follow your Noctalia palette."));
 
@@ -341,6 +356,9 @@ void Editor::updatePanel() {
     }
     m_wrap->setCheckedImmediate(m_view.wrap);
     m_showMargin->setCheckedImmediate(m_view.showMargin);
+    m_scrollbarToggle->setCheckedImmediate(m_view.scrollbar);
+    m_lineNumbersToggle->setCheckedImmediate(m_view.lineNumbers);
+    m_highlightToggle->setCheckedImmediate(m_view.highlightLine);
     if (m_marginColumn->value() != m_view.marginColumn) {
       m_marginColumn->setValue(m_view.marginColumn);
     }
