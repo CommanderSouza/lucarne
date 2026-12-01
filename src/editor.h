@@ -40,6 +40,8 @@ public:
   void openPaths(std::vector<std::filesystem::path> paths);
 
 private:
+  // Style::controlHeightSm + 2 * Style::spaceSm; shared by the header and the tab strip in it.
+  static constexpr float headerHeight = 48.0F;
   enum class Action { New, Open, Save, SaveAs, Undo, Redo, Close, Quit, Info, Preferences, Recents, Find, Replace, Rename };
   enum class Panel { None, Info, Preferences, Recents };
   struct Tab {
@@ -66,7 +68,7 @@ private:
 
   void buildScene();
   void buildTabs();
-  void layoutTabs(float width, float top);
+  void layoutTabs(float x, float width, float top);
   void updateTabDrag(float x, float y);
   void finishTabDrag(float x, float y, bool insideTab);
   void cancelTabDrag();

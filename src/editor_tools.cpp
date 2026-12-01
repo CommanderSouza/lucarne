@@ -1,5 +1,7 @@
 #include "editor.h"
 
+#include "manual_layout.h"
+
 #include "core/deferred_call.h"
 #include "core/input/key_modifiers.h"
 #include "core/input/key_symbols.h"
@@ -135,7 +137,10 @@ std::string fold(std::string_view text) {
 
 void Editor::buildTools() {
   const auto close = [this] { setPanel(Panel::None); };
-  auto sidebar = ui::box({.out = &m_sidebar, .fill = colorSpecFromRole(ColorRole::SurfaceContainerLow), .visible = false});
+  auto sidebar = std::make_unique<ManualBox>();
+  m_sidebar = sidebar.get();
+  sidebar->setFill(colorSpecFromRole(ColorRole::SurfaceContainerLow));
+  sidebar->setVisible(false);
   const auto makePanel = [&](ScrollView** out, std::string title) -> Flex& {
     auto scroll = std::make_unique<ScrollView>();
     *out = scroll.get();

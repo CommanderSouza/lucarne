@@ -30,7 +30,8 @@ auto tabButton(Button** out, std::string glyph, std::string tooltip, std::functi
 } // namespace
 
 void Editor::buildTabs() {
-  auto header = ui::box({.out = &m_tabHeader, .fill = colorSpecFromRole(ColorRole::SurfaceContainerLow)});
+  // Transparent: the strip sits on the header bar.
+  auto header = ui::box({.out = &m_tabHeader, .fill = clearColorSpec()});
   header->addChild(tabButton(&m_tabBack, "chevron-left", "Previous tab", [this] { stepTab(-1); }));
   header->addChild(tabButton(&m_tabForward, "chevron-right", "Next tab", [this] { stepTab(1); }));
   header->addChild(tabButton(&m_tabAdd, "plus", "New tab (Ctrl+T)", [this] { activate(Action::New); }));
@@ -64,17 +65,21 @@ void Editor::buildTabs() {
   });
   rename->setOnFocusLoss([this] { finishRename(true); });
   header->addChild(std::move(rename));
+  // The strip sits inside the header bar, which is added after it; draw it above the bar.
+  header->setZIndex(1);
   m_root->addChild(std::move(header));
 }
 
-void Editor::layoutTabs(float width, float top) {
+void Editor::layoutTabs(float left, float width, float top) {
   auto& renderer = m_surface.renderTarget().renderer();
-  const float edge = Style::spaceXs + 2.0F, gap = Style::spaceXs;
-  const float height = tabHeight + 2 * edge;
-  m_tabHeader->arrange(renderer, {0, top, width, height});
-  const float available = width - 2 * edge - tabHeight - gap;
+  // The strip lives inside the header bar: no horizontal margin, centered vertically.
+  const float gap = Style::spaceXs;
+  const float height = headerHeight;
+  const float edge = (height - tabHeight) / 2;
+  m_tabHeader->arrange(renderer, {left, top, width, height});
+  const float available = width - tabHeight - gap;
   const bool overflow = tabWidth * m_tabs.size() + gap * (m_tabs.size() - 1) > available;
-  const float x = edge + (overflow ? tabHeight + gap : 0.0F);
+  const float x = overflow ? tabHeight + gap : 0.0F;
   const float contentWidth = std::max(tabWidth, available - (overflow ? 2 * (tabHeight + gap) : 0.0F));
   const auto tabsVisible = std::max<std::size_t>(1, static_cast<std::size_t>((contentWidth + gap) / (tabWidth + gap)));
   if (!m_tabDrag || !m_tabDrag->moving) {
@@ -105,7 +110,7 @@ void Editor::layoutTabs(float width, float top) {
   m_tabBack->setVisible(overflow);
   m_tabForward->setVisible(overflow);
   if (overflow) {
-    m_tabBack->arrange(renderer, {edge, edge, tabHeight, tabHeight});
+    m_tabBack->arrange(renderer, {0, edge, tabHeight, tabHeight});
     m_tabForward->arrange(renderer, {x + occupied + gap, edge, tabHeight, tabHeight});
   }
   m_tabAdd->arrange(renderer, {x + occupied + gap + (overflow ? tabHeight + gap : 0.0F), edge, tabHeight, tabHeight});
@@ -117,7 +122,8 @@ void Editor::layoutTabs(float width, float top) {
     const float markerX = std::clamp(x + static_cast<float>(slot - m_tabOffset) * tabPitch - gap / 2,
                                       x - gap / 2, x + occupied + gap / 2);
     m_tabDropMarker->arrange(renderer, {markerX - 1.5F, 0, 3.0F, height});
-    const float ghostX = std::clamp(m_tabDrag->x - m_tabDrag->gripX, 0.0F, std::max(0.0F, width - tabWidth));
+    // Drag positions are in window coordinates; the strip starts at `left`.
+    const float ghostX = std::clamp(m_tabDrag->x - left - m_tabDrag->gripX, 0.0F, std::max(0.0F, width - tabWidth));
     m_tabGhost->arrange(renderer, {ghostX, edge + 3.0F, tabWidth, tabHeight});
   }
   if (m_renaming) {
@@ -134,7 +140,7 @@ void Editor::layoutTabs(float width, float top) {
 }
 
 std::size_t Editor::tabDropSlot(float x) const {
-  const float fromLeft = x - m_tabClip->x();
+  const float fromLeft = x - m_tabHeader->x() - m_tabClip->x();
   const auto slot = static_cast<int>(std::floor((fromLeft + tabPitch - tabWidth / 2) / tabPitch));
   return m_tabOffset + std::clamp(slot, 0, static_cast<int>(m_visibleTabs));
 }
@@ -143,10 +149,11 @@ int Editor::tabDragScrollDirection() const {
   if (!m_tabDrag || !m_tabDrag->moving || !m_tabHeader->containsScenePoint(m_tabDrag->x, m_tabDrag->y)) {
     return 0;
   }
-  if (m_tabDrag->x < m_tabClip->x() + dragEdge && m_tabOffset > 0) {
+  const float clipLeft = m_tabHeader->x() + m_tabClip->x();
+  if (m_tabDrag->x < clipLeft + dragEdge && m_tabOffset > 0) {
     return -1;
   }
-  if (m_tabDrag->x > m_tabClip->x() + m_tabClip->width() - dragEdge
+  if (m_tabDrag->x > clipLeft + m_tabClip->width() - dragEdge
       && m_tabOffset + m_visibleTabs < m_tabs.size()) {
     return 1;
   }

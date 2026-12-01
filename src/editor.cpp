@@ -1,5 +1,7 @@
 #include "editor.h"
 
+#include "manual_layout.h"
+
 #include "core/input/key_modifiers.h"
 #include "core/input/key_symbols.h"
 #include "lucarne_config.h"
@@ -20,7 +22,6 @@
 
 namespace lucarne {
 namespace {
-constexpr float headerHeight = Style::controlHeightSm + 2 * Style::spaceSm;
 constexpr float menuWidth = 226.0F;
 
 std::unique_ptr<Button> toolbarButton(Button** out, std::string glyph, std::string text, std::string tooltip,
@@ -99,17 +100,18 @@ Editor::~Editor() {
 }
 
 void Editor::buildScene() {
-  m_root = ui::box({.fill = colorSpecFromRole(ColorRole::Surface)});
+  m_root = std::make_unique<ManualBox>();
+  m_root->setFill(colorSpecFromRole(ColorRole::Surface));
   m_root->setAnimationManager(&m_animations);
   buildTabs();
 
   auto header = ui::box({.out = &m_header, .fill = colorSpecFromRole(ColorRole::SurfaceContainer)});
   header->addChild(ui::row({.out = &m_headerLeft, .align = FlexAlign::Center, .gap = Style::spaceXs},
-      toolbarButton(&m_open, "folder-open", "Open", "Open a file (Ctrl+O)", [this] { activate(Action::Open); }),
+      toolbarButton(&m_open, "folder-open", "", "Open a file (Ctrl+O)", [this] { activate(Action::Open); }),
       toolbarButton(nullptr, "history", "", "Recent documents (Ctrl+Shift+O)",
                     [this] { activate(Action::Recents); })));
   header->addChild(ui::row({.out = &m_headerRight, .align = FlexAlign::Center, .gap = Style::spaceXs},
-      toolbarButton(&m_save, "device-floppy", "Save", "Save (Ctrl+S)", [this] { activate(Action::Save); }),
+      toolbarButton(&m_save, "device-floppy", "", "Save (Ctrl+S)", [this] { activate(Action::Save); }),
       toolbarButton(nullptr, "info-circle", "", "Document info", [this] { activate(Action::Info); }),
       toolbarButton(&m_more, "dots-vertical", "", "Main menu", [this] { setMenu(!m_menuFrame->visible()); })));
   header->addChild(ui::label({.out = &m_title, .text = "Untitled", .fontSize = Style::fontSizeBody,
@@ -117,7 +119,7 @@ void Editor::buildScene() {
                              .maxLines = 1, .textAlign = TextAlign::Center, .ellipsize = TextEllipsize::Middle}));
   m_root->addChild(std::move(header));
 
-  auto editorLayer = std::make_unique<Node>();
+  auto editorLayer = std::make_unique<ManualNode>();
   m_editorLayer = editorLayer.get();
   m_editorLayer->setClipChildren(true);
   m_root->addChild(std::move(editorLayer));
@@ -199,19 +201,16 @@ void Editor::layout() {
                           m_connection.outputForSurface(m_surface.wlSurface()));
   }
   m_root->arrange(renderer, {0, 0, w, h});
-  // Header bar on top like the rest of the family, tabs right below it.
+  // One header bar: icon actions on both sides and the tabs in between, like a browser.
   m_header->arrange(renderer, {0, 0, w, headerHeight});
-  layoutTabs(w, headerHeight);
-  const float chromeEnd = headerHeight + m_tabHeader->height();
   const auto left = m_headerLeft->measure(renderer, {});
   const auto right = m_headerRight->measure(renderer, {});
   m_headerLeft->arrange(renderer, {edge, 0, left.width, headerHeight});
   m_headerRight->arrange(renderer, {w - edge - right.width, 0, right.width, headerHeight});
-  const float titleInset = std::max(left.width, right.width) + 2 * edge;
-  m_title->setMaxWidth(std::max(1.0F, w - 2 * titleInset));
-  m_title->measure(renderer);
-  const auto titleHeight = m_title->height();
-  m_title->arrange(renderer, {titleInset, (headerHeight - titleHeight) / 2, m_title->maxWidth(), titleHeight});
+  const float tabsX = edge + left.width + Style::spaceMd;
+  layoutTabs(tabsX, std::max(1.0F, w - tabsX - right.width - edge - Style::spaceMd), 0.0F);
+  const float chromeEnd = headerHeight;
+  m_title->setVisible(false); // the tabs name the documents; the window title still does too
 
   const auto [line, column] = lineColumn(tab().state.document.text, m_editor->cursorOffset(),
                                          tab().state.options.tabWidth);
@@ -244,7 +243,12 @@ void Editor::layout() {
   if (m_menuFrame->visible()) {
     const auto height = m_menu->measure(renderer, {}).height;
     m_menuDismiss->arrange(renderer, {0, 0, w, h});
-    m_menuFrame->arrange(renderer, {w - menuWidth - edge, chromeEnd + edge / 2, menuWidth, height});
+    // Directly under the menu button, right edges aligned.
+    float buttonX = 0.0F;
+    float buttonY = 0.0F;
+    Node::absolutePosition(m_more, buttonX, buttonY);
+    const float menuX = std::max(edge, buttonX + m_more->width() - menuWidth);
+    m_menuFrame->arrange(renderer, {menuX, buttonY + m_more->height() + 2.0F, menuWidth, height});
     m_menu->arrange(renderer, {0, 0, menuWidth, height});
   }
   if (m_dialogShade->visible()) {
@@ -282,7 +286,7 @@ void Editor::pointer(const PointerEvent& event) {
     break;
   case PointerEvent::Type::Button:
     if (!m_dispatcher.pointerButton(x, y, event.button, event.pressed, event.serial, event.time, event.touch)
-        && event.pressed && event.button == BTN_LEFT && y < m_tabHeader->height() + headerHeight
+        && event.pressed && event.button == BTN_LEFT && y < headerHeight
         && !m_dialogShade->visible()) {
       m_surface.beginMove(event.serial);
     }
