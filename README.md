@@ -4,6 +4,8 @@ Lucarne is a small, independent native Wayland text editor for the Noctalia
 desktop. Its name is French for a small roof window. The icon pairs an indigo
 page and lavender text with a warm gold caret, alongside Lueur and Luciole.
 
+![Lucarne](docs/screenshot.png)
+
 Lucarne uses the pinned C++23 Noctalia UI toolkit from Luciole for rendering and
 controls. Its C++23 application uses Wayland, EGL/OpenGL ES and GLib/GIO directly,
 without GTK or Qt. The Wayland and desktop-entry ID is `local.lucarne.Editor`.
