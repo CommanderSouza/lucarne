@@ -106,3 +106,10 @@ makepkg -D packaging/arch
 The recipe takes Lucarne's source from this local archive and verifies the
 downloaded Luciole toolkit against its pinned checksum. The package registers
 Lucarne for `text/plain` in **Open With**.
+
+## Credits
+
+Thanks to these open source projects:
+
+- [Luciole](https://github.com/noctalia-dev/luciole) (MIT): the Noctalia UI toolkit Lucarne is built on, pinned in `subprojects/`, with the editor patches in `subprojects/packagefiles/luciole/`.
+- [Noctalia](https://github.com/noctalia-dev/noctalia) (MIT): the desktop shell whose palette and look Lucarne follows.
