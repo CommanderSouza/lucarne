@@ -72,6 +72,8 @@ size limit. Very large files and IDE features are outside this first version.
 
 ## Noctalia colors
 
+Corners follow Noctalia's shell corner-radius setting live, including square corners at zero.
+
 Lucarne watches `$XDG_CONFIG_HOME/lucarne/colors.toml` (`~/.config/lucarne/colors.toml`
 by default) and retains the last valid palette if a write is temporarily invalid.
 If no Lucarne palette is present, it follows the live Luciole palette generated

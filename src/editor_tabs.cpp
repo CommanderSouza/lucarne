@@ -40,7 +40,7 @@ void Editor::buildTabs() {
   clip->setClipChildren(true);
   header->addChild(std::move(clip));
   auto marker = ui::box({.out = &m_tabDropMarker, .fill = colorSpecFromRole(ColorRole::Primary),
-                         .radius = 1.5F, .visible = false});
+                         .styleRadius = 1.5F, .visible = false});
   marker->setHitTestVisible(false);
   marker->setZIndex(2);
   header->addChild(std::move(marker));

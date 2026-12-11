@@ -1,4 +1,5 @@
 #include "app/main_loop.h"
+#include "noctalia_corners.h"
 #include "clipboard.h"
 #include "core/application_identity.h"
 #include "core/files/resource_paths.h"
@@ -112,6 +113,7 @@ int main(int argc, char** argv) {
     });
 
     GlibPollSource glib;
+    noctalia::CornerWatcher corners;
     setPalette(luciole::defaultPalette(luciole::ColorScheme::Dark));
     const char* fixture = std::getenv("LUCARNE_USE_LUCIOLE_PALETTE");
     const bool forceLuciole = fixture && std::string_view(fixture) == "1";
