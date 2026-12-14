@@ -19,8 +19,8 @@
 namespace lucarne {
 namespace {
 constexpr float tabHeight = Style::controlHeightSm;
-constexpr float tabWidth = 144.0F;
-constexpr float tabPitch = tabWidth + Style::spaceXs;
+constexpr float minTabWidth = 96.0F;
+constexpr float maxTabWidth = 240.0F;
 constexpr float dragThreshold = 8.0F;
 constexpr float dragEdge = 14.0F;
 
@@ -80,29 +80,62 @@ void Editor::layoutTabs(float left, float width, float top) {
   const float edge = (height - tabHeight) / 2;
   m_tabHeader->arrange(renderer, {left, top, width, height});
   const float available = width - tabHeight - gap;
-  const bool overflow = tabWidth * m_tabs.size() + gap * (m_tabs.size() - 1) > available;
+  // Each tab is as wide as its title, within limits; a long title is ellipsized.
+  float total = 0.0F;
+  for (auto& item : m_tabs) {
+    item->label->setMaxWidth(maxTabWidth - tabHeight - 2 * edge);
+    item->label->measure(renderer);
+    item->stripWidth = std::clamp(std::ceil(item->label->width()) + tabHeight + 2 * edge, minTabWidth, maxTabWidth);
+    total += item->stripWidth + gap;
+  }
+  const bool overflow = total - gap > available;
   const float x = overflow ? tabHeight + gap : 0.0F;
-  const float contentWidth = std::max(tabWidth, available - (overflow ? 2 * (tabHeight + gap) : 0.0F));
-  const auto tabsVisible = std::max<std::size_t>(1, static_cast<std::size_t>((contentWidth + gap) / (tabWidth + gap)));
+  const float contentWidth = std::max(minTabWidth, available - (overflow ? 2 * (tabHeight + gap) : 0.0F));
+  // How many tabs from `first` fit in the strip; always at least one.
+  const auto fitting = [&](std::size_t first) {
+    std::size_t count = 0;
+    float used = 0.0F;
+    while (first + count < m_tabs.size()) {
+      used += m_tabs[first + count]->stripWidth + (count ? gap : 0.0F);
+      if (count && used > contentWidth) {
+        break;
+      }
+      ++count;
+    }
+    return count;
+  };
+  m_tabOffset = std::min(m_tabOffset, m_tabs.empty() ? 0 : m_tabs.size() - 1);
   if (!m_tabDrag || !m_tabDrag->moving) {
     if (m_selected < m_tabOffset) {
       m_tabOffset = m_selected;
-    } else if (m_selected >= m_tabOffset + tabsVisible) {
-      m_tabOffset = m_selected + 1 - tabsVisible;
+    }
+    while (m_selected >= m_tabOffset + fitting(m_tabOffset)) {
+      ++m_tabOffset;
     }
   }
-  m_tabOffset = std::min(m_tabOffset, m_tabs.size() > tabsVisible ? m_tabs.size() - tabsVisible : 0);
-  m_visibleTabs = std::min(tabsVisible, m_tabs.size());
-  const float occupied = m_visibleTabs * tabPitch - gap;
+  // Fill the strip: no empty room at the end while earlier tabs are scrolled away.
+  while (m_tabOffset > 0 && m_tabOffset - 1 + fitting(m_tabOffset - 1) >= m_tabs.size()) {
+    --m_tabOffset;
+  }
+  m_visibleTabs = fitting(m_tabOffset);
+  float occupied = 0.0F;
+  for (std::size_t index = m_tabOffset; index < m_tabOffset + m_visibleTabs; ++index) {
+    auto& item = *m_tabs[index];
+    item.stripWidth = std::min(item.stripWidth, contentWidth);
+    item.stripX = occupied;
+    occupied += item.stripWidth + gap;
+  }
+  occupied = std::max(0.0F, occupied - gap);
   m_tabClip->arrange(renderer, {x, edge, occupied, tabHeight});
   for (std::size_t index = 0; index < m_tabs.size(); ++index) {
     auto& tab = *m_tabs[index];
-    const bool show = index >= m_tabOffset && index < m_tabOffset + tabsVisible;
+    const bool show = index >= m_tabOffset && index < m_tabOffset + m_visibleTabs;
     tab.labelBox->setVisible(show);
     if (!show) {
       continue;
     }
-    tab.labelBox->arrange(renderer, {static_cast<float>(index - m_tabOffset) * tabPitch, 0, tabWidth, tabHeight});
+    const float tabWidth = tab.stripWidth;
+    tab.labelBox->arrange(renderer, {tab.stripX, 0, tabWidth, tabHeight});
     tab.select->arrange(renderer, {0, 0, tabWidth - tabHeight, tabHeight});
     tab.label->setMaxWidth(tabWidth - tabHeight - 2 * edge);
     tab.label->measure(renderer);
@@ -121,12 +154,13 @@ void Editor::layoutTabs(float left, float width, float top) {
   m_tabDropMarker->setVisible(dragging);
   if (dragging) {
     const auto slot = tabDropSlot(m_tabDrag->x);
-    const float markerX = std::clamp(x + static_cast<float>(slot - m_tabOffset) * tabPitch - gap / 2,
-                                      x - gap / 2, x + occupied + gap / 2);
+    const float markerX = slot < m_tabOffset + m_visibleTabs ? x + m_tabs[slot]->stripX - gap / 2
+                                                             : x + occupied + gap / 2;
     m_tabDropMarker->arrange(renderer, {markerX - 1.5F, 0, 3.0F, height});
     // Drag positions are in window coordinates; the strip starts at `left`.
-    const float ghostX = std::clamp(m_tabDrag->x - left - m_tabDrag->gripX, 0.0F, std::max(0.0F, width - tabWidth));
-    m_tabGhost->arrange(renderer, {ghostX, edge + 3.0F, tabWidth, tabHeight});
+    const float ghostWidth = m_tabDrag->source->stripWidth;
+    const float ghostX = std::clamp(m_tabDrag->x - left - m_tabDrag->gripX, 0.0F, std::max(0.0F, width - ghostWidth));
+    m_tabGhost->arrange(renderer, {ghostX, edge + 3.0F, ghostWidth, tabHeight});
   }
   if (m_renaming) {
     const auto index = static_cast<std::size_t>(
@@ -135,16 +169,19 @@ void Editor::layoutTabs(float left, float width, float top) {
     m_rename->setVisible(show);
     if (show) {
       // Cover the label but leave the close button usable.
-      m_rename->arrange(renderer, {x + static_cast<float>(index - m_tabOffset) * tabPitch, edge,
-                                   tabWidth - tabHeight, tabHeight});
+      m_rename->arrange(renderer, {x + m_renaming->stripX, edge, m_renaming->stripWidth - tabHeight, tabHeight});
     }
   }
 }
 
 std::size_t Editor::tabDropSlot(float x) const {
+  // The slot before the first visible tab whose middle lies right of the pointer.
   const float fromLeft = x - m_tabHeader->x() - m_tabClip->x();
-  const auto slot = static_cast<int>(std::floor((fromLeft + tabPitch - tabWidth / 2) / tabPitch));
-  return m_tabOffset + std::clamp(slot, 0, static_cast<int>(m_visibleTabs));
+  std::size_t slot = m_tabOffset;
+  while (slot < m_tabOffset + m_visibleTabs && fromLeft > m_tabs[slot]->stripX + m_tabs[slot]->stripWidth / 2) {
+    ++slot;
+  }
+  return slot;
 }
 
 int Editor::tabDragScrollDirection() const {

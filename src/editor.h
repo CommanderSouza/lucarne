@@ -57,6 +57,9 @@ private:
     Button* close = nullptr;
     InputArea* select = nullptr;
     Input* input = nullptr;
+    // Place in the tab strip, set by layoutTabs: tabs are as wide as their title.
+    float stripX = 0.0F;
+    float stripWidth = 0.0F;
     // Watches the file on disk; replaced when the tab's file changes.
     std::unique_ptr<GFileMonitor, void (*)(GFileMonitor*)> monitor{nullptr, +[](GFileMonitor* monitor) {
       g_file_monitor_cancel(monitor); // a cancelled monitor emits nothing more
