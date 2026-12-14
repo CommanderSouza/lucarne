@@ -61,6 +61,14 @@ bool writeAll(int fd, std::string_view bytes) {
 }
 } // namespace
 
+std::optional<struct stat> changedOnDisk(const FileVersion& version) {
+  struct stat latest {};
+  if (stat(version.target.c_str(), &latest) != 0 || !S_ISREG(latest.st_mode) || sameVersion(version.metadata, latest)) {
+    return std::nullopt;
+  }
+  return latest;
+}
+
 std::expected<Document, std::string> readDocument(const fs::path& path) {
   std::error_code error;
   const auto target = fs::canonical(path, error);

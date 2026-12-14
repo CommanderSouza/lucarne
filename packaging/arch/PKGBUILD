@@ -1,6 +1,6 @@
 pkgname=lucarne
-pkgver=0.3.0
-pkgrel=3
+pkgver=0.4.0
+pkgrel=1
 pkgdesc='A native Wayland plain-text editor with Noctalia UI'
 arch=('x86_64')
 license=('GPL-3.0-or-later' 'MIT')

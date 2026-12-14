@@ -51,12 +51,13 @@ const Regex& grammar(Language language) {
   }
 }
 
+} // namespace
+
 std::string paletteHex(ColorRole role) {
   const auto color = resolveColorSpec(colorSpecFromRole(role));
   const auto byte = [](float channel) { return static_cast<int>(std::clamp(channel, 0.0F, 1.0F) * 255 + 0.5F); };
   return std::format("#{:02x}{:02x}{:02x}", byte(color.r), byte(color.g), byte(color.b));
 }
-} // namespace
 
 Language languageFor(const std::filesystem::path& path) {
   auto extension = path.extension().string();

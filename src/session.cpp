@@ -64,6 +64,9 @@ Json snapshot(const SessionData& data) {
     if (!tab.name.empty()) {
       entry["name"] = tab.name;
     }
+    if (tab.reading) {
+      entry["reading"] = true;
+    }
     if (tab.dirty()) {
       entry["draft"] = doc.text;
       entry["savedText"] = tab.savedText;
@@ -126,6 +129,7 @@ std::optional<TabState> readTab(const Json& entry) {
   tab.scrollY = std::clamp(entry.value("scrollY", 0.0F), 0.0F, 10'000'000.0F);
   tab.untitled = entry.value("untitled", std::size_t{});
   tab.name = entry.value("name", std::string{});
+  tab.reading = entry.value("reading", false);
   return tab;
 }
 } // namespace

@@ -47,6 +47,8 @@ struct TabState {
   std::size_t untitled = 0;
   // Name the user gave an unsaved tab, such as "todo". Empty means the placeholder is shown.
   std::string name;
+  // Markdown tabs only: show the rendered reading view instead of the source.
+  bool reading = false;
 
   bool dirty() const { return document.bom != savedBom || document.text != savedText; }
 };

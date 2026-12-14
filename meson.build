@@ -1,8 +1,10 @@
 project('lucarne', 'c', 'cpp',
-  version: '0.3.0',
+  version: '0.4.0',
   meson_version: '>=1.3',
   default_options: ['cpp_std=c++23', 'warning_level=2', 'buildtype=release'],
 )
+
+add_project_arguments('-Wno-missing-field-initializers', language: 'cpp')
 
 toolkit = subproject('luciole')
 asset_install_dir = get_option('datadir') / 'lucarne' / 'assets'
@@ -23,6 +25,8 @@ executable('lucarne',
     'src/editor_tabs.cpp',
     'src/editor_tools.cpp',
     'src/editor_extras.cpp',
+    'src/editor_reader.cpp',
+    'src/markdown.cpp',
     'src/text_tools.cpp',
     'src/session.cpp',
     'src/document.cpp',
@@ -60,4 +64,10 @@ test('session recovery and external revisions', executable('session-test',
   ['tests/session.cpp', 'src/session.cpp', 'src/document.cpp'],
   include_directories: include_directories('src'),
   dependencies: [gio, dependency('nlohmann_json'), dependency('threads')],
+))
+
+test('markdown reading view', executable('markdown-test',
+  ['tests/markdown.cpp', 'src/markdown.cpp'],
+  include_directories: include_directories('src'),
+  dependencies: gio,
 ))

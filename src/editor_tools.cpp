@@ -162,6 +162,7 @@ void Editor::buildTools() {
       [this](std::size_t index, std::string_view) {
     tab().state.options.language = static_cast<Language>(index);
     m_editor->refreshHighlight();
+    showView(); // the reading view is offered for Markdown only
     queueSession();
   })));
   details->addChild(settingsRow("Encoding", choice(&m_encoding, {"UTF-8", "UTF-8 with BOM"},
@@ -212,6 +213,9 @@ void Editor::buildTools() {
   const auto viewChanged = [this] {
     for (auto& tab : m_tabs) {
       configureTab(*tab);
+    }
+    if (reading()) {
+      rebuildReader();
     }
     queueSession();
     m_surface.requestLayout();

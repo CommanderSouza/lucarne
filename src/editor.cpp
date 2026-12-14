@@ -23,6 +23,8 @@
 namespace lucarne {
 namespace {
 constexpr float menuWidth = 226.0F;
+// The reading view keeps lines to a comfortable length and centres them.
+constexpr float readableWidth = 760.0F;
 
 std::unique_ptr<Button> toolbarButton(Button** out, std::string glyph, std::string text, std::string tooltip,
                                       std::function<void()> click) {
@@ -59,6 +61,9 @@ Editor::Editor(WaylandConnection& connection, RenderContext& renderer, TextInput
     for (const auto& tab : m_tabs) {
       tab->input->refreshHighlight();
     }
+    if (reading()) {
+      rebuildReader(); // its colours are baked into the markup
+    }
     m_surface.requestLayout();
   });
   connection.setPointerEventCallback([this](const PointerEvent& event) { pointer(event); });
@@ -66,6 +71,9 @@ Editor::Editor(WaylandConnection& connection, RenderContext& renderer, TextInput
   connection.setKeyboardFocusCallback([this](wl_surface* surface, bool entered) {
     if (surface != m_surface.wlSurface()) {
       return;
+    }
+    if (entered) {
+      scheduleDiskCheck(); // catches changes a file monitor can miss, such as on network mounts
     }
     if (!entered) {
       m_dispatcher.setFocus(nullptr);
@@ -111,6 +119,7 @@ void Editor::buildScene() {
       toolbarButton(nullptr, "history", "", "Recent documents (Ctrl+Shift+O)",
                     [this] { activate(Action::Recents); })));
   header->addChild(ui::row({.out = &m_headerRight, .align = FlexAlign::Center, .gap = Style::spaceXs},
+      toolbarButton(&m_readButton, "book", "", "Reading view (Ctrl+E)", [this] { activate(Action::Reading); }),
       toolbarButton(&m_save, "device-floppy", "", "Save (Ctrl+S)", [this] { activate(Action::Save); }),
       toolbarButton(nullptr, "info-circle", "", "Document info", [this] { activate(Action::Info); }),
       toolbarButton(&m_more, "dots-vertical", "", "Main menu", [this] { setMenu(!m_menuFrame->visible()); })));
@@ -124,6 +133,7 @@ void Editor::buildScene() {
   m_editorLayer->setClipChildren(true);
   m_root->addChild(std::move(editorLayer));
   buildEditorExtras();
+  buildReader();
   buildTools();
   m_root->addChild(ui::label({.out = &m_status, .fontSize = Style::fontSizeCaption,
                              .maxLines = 2, .ellipsize = TextEllipsize::End, .visible = false}));
@@ -151,12 +161,14 @@ void Editor::buildScene() {
       {.id = static_cast<int>(Action::Open), .label = "Open…", .glyph = "folder-open", .shortcut = "Ctrl+O"},
       {.id = static_cast<int>(Action::Save), .label = "Save", .glyph = "device-floppy", .shortcut = "Ctrl+S"},
       {.id = static_cast<int>(Action::SaveAs), .label = "Save As…", .glyph = "file-export", .shortcut = "Ctrl+Shift+S"},
+      {.id = static_cast<int>(Action::Reload), .label = "Reload", .glyph = "refresh", .shortcut = "F5"},
       {.label = "", .separator = true},
       {.id = static_cast<int>(Action::Undo), .label = "Undo", .glyph = "arrow-back-up", .shortcut = "Ctrl+Z"},
       {.id = static_cast<int>(Action::Redo), .label = "Redo", .glyph = "arrow-forward-up", .shortcut = "Ctrl+Shift+Z"},
       {.label = "", .separator = true},
       {.id = static_cast<int>(Action::Find), .label = "Find", .glyph = "search", .shortcut = "Ctrl+F"},
       {.id = static_cast<int>(Action::Replace), .label = "Find and Replace", .glyph = "replace", .shortcut = "Ctrl+H"},
+      {.id = static_cast<int>(Action::Reading), .label = "Reading View", .glyph = "book", .shortcut = "Ctrl+E"},
       {.id = static_cast<int>(Action::Info), .label = "Document Info", .glyph = "info-circle"},
       {.id = static_cast<int>(Action::Preferences), .label = "Preferences", .glyph = "settings", .shortcut = "Ctrl+,"},
       {.id = static_cast<int>(Action::Recents), .label = "Recent Documents", .glyph = "history", .shortcut = "Ctrl+Shift+O"},
@@ -215,7 +227,7 @@ void Editor::layout() {
 
   const auto [line, column] = lineColumn(tab().state.document.text, m_editor->cursorOffset(),
                                          tab().state.options.tabWidth);
-  m_position->setText(std::format("Ln {}, Col {}", line, column));
+  m_position->setText(reading() ? std::string("Reading view") : std::format("Ln {}, Col {}", line, column));
   m_position->measure(renderer);
   const float positionWidth = m_position->width();
   float footer = m_position->height() + 2 * edge;
@@ -236,6 +248,13 @@ void Editor::layout() {
   m_editorLayer->arrange(renderer, {0, bodyTop, editorWidth, bodyHeight});
   layoutEditorExtras(renderer, margin, edge, std::max(1.0F, editorWidth - 2 * margin),
                      std::max(1.0F, bodyHeight - 2 * edge));
+  if (m_reader->visible()) {
+    // The scrollbar sits at the pane's edge; the text is centred by padding inside it.
+    const float side = std::max(margin, (editorWidth - readableWidth) / 2);
+    m_reader->setViewportPaddingH(Style::spaceSm);
+    m_reader->content()->setPadding(0.0F, side - Style::spaceSm, 0.0F, side - Style::spaceSm);
+    m_reader->arrange(renderer, {0, 0, editorWidth, bodyHeight});
+  }
   if (m_sidebar->visible()) {
     m_sidebar->arrange(renderer, {editorWidth, bodyTop, sidebarWidth, bodyHeight});
     auto* panel = m_panel == Panel::Info ? m_info : m_panel == Panel::Preferences ? m_preferences : m_recents;
@@ -354,6 +373,7 @@ void Editor::key(const KeyboardEvent& event) {
       case XKB_KEY_f: activate(Action::Find); return;
       case XKB_KEY_h: activate(Action::Replace); return;
       case XKB_KEY_comma: activate(Action::Preferences); return;
+      case XKB_KEY_e: activate(Action::Reading); return;
       default: break;
       }
     }
@@ -363,6 +383,10 @@ void Editor::key(const KeyboardEvent& event) {
     }
     if (event.sym == XKB_KEY_F2 && !event.modifiers) {
       activate(Action::Rename);
+      return;
+    }
+    if (event.sym == XKB_KEY_F5 && !event.modifiers) {
+      activate(Action::Reload);
       return;
     }
     if (event.sym == XKB_KEY_F3 && m_searchBar->visible()) {
@@ -387,11 +411,15 @@ void Editor::key(const KeyboardEvent& event) {
       return;
     }
   }
+  if (reading() && !m_dispatcher.focusedArea() && readerKey(event.sym, event.modifiers)) {
+    return;
+  }
   m_dispatcher.keyEvent(event.sym, event.utf32, event.modifiers, true, event.preedit);
 }
 
 void Editor::focusEditor() {
-  if (m_editor->enabled()) {
+  // Hidden behind the reading view, the editor must not take typing.
+  if (m_editor->enabled() && m_editor->visible()) {
     m_dispatcher.setFocus(m_editor->inputArea());
   }
 }
@@ -456,12 +484,13 @@ void Editor::chooseDialog(const DialogChoice& choice) {
 void Editor::sync() {
   const auto title = tabTitle(tab());
   refreshTab(tab());
+  watchTabs();
   if (m_title->text() != title) {
     m_title->setText(title);
     m_surface.setTitle(title + " — Lucarne");
   }
   const bool available = m_sessionReady && !m_working && !m_chooser;
-  for (auto* button : {m_open, m_save, m_more}) {
+  for (auto* button : {m_open, m_save, m_more, m_readButton}) {
     button->setEnabled(available);
   }
   m_tabAdd->setEnabled(available && m_tabs.size() < maxTabs);
@@ -530,10 +559,16 @@ void Editor::runAction(Action action) {
     break;
   case Action::SaveAs: chooseFile(true); break;
   case Action::Undo:
+    if (reading()) {
+      setReading(false);
+    }
     focusEditor();
     m_dispatcher.keyEvent(XKB_KEY_z, 'z', KeyMod::Ctrl, true);
     break;
   case Action::Redo:
+    if (reading()) {
+      setReading(false);
+    }
     focusEditor();
     m_dispatcher.keyEvent(XKB_KEY_Z, 'Z', KeyMod::Ctrl | KeyMod::Shift, true);
     break;
@@ -542,9 +577,16 @@ void Editor::runAction(Action action) {
   case Action::Info: setPanel(m_panel == Panel::Info ? Panel::None : Panel::Info); break;
   case Action::Preferences: setPanel(m_panel == Panel::Preferences ? Panel::None : Panel::Preferences); break;
   case Action::Recents: setPanel(m_panel == Panel::Recents ? Panel::None : Panel::Recents); break;
-  case Action::Find: setSearch(true); break;
-  case Action::Replace: setSearch(true, true); break;
+  case Action::Find:
+  case Action::Replace:
+    if (reading()) {
+      setReading(false);
+    }
+    setSearch(true, action == Action::Replace);
+    break;
   case Action::Rename: beginRename(&tab()); break;
+  case Action::Reading: setReading(!reading()); break;
+  case Action::Reload: reloadTab(&tab()); break;
   }
 }
 

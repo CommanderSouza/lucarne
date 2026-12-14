@@ -36,7 +36,9 @@ FileChooser portal. On Umbriel this can be
 | `Ctrl+O` | Open |
 | `Ctrl+Shift+O` | Search recent documents |
 | `Ctrl+S` / `Ctrl+Shift+S` | Save / Save As |
-| `Ctrl+W` | Close tab; prompts before discarding unsaved changes |
+| `Ctrl+W` | Close tab; prompts before discarding unsaved changes. Closing the last tab quits |
+| `Ctrl+E` | Reading view of a Markdown document, and back to editing |
+| `F5` | Reload the file from disk |
 | `Ctrl+Q` | Quit and keep the editing session |
 | `Ctrl+F` / `Ctrl+H` | Find / Find and Replace |
 | `Enter` / `Shift+Enter` in Find | Next / previous match |
@@ -45,6 +47,12 @@ FileChooser portal. On Umbriel this can be
 | `Tab` / `Shift+Tab` | Indent / outdent |
 | `Ctrl+A`, `Ctrl+X/C/V` | Select all, cut/copy/paste |
 | `Ctrl+Z`, `Ctrl+Shift+Z` | Undo, redo |
+
+Markdown documents have a **reading view** (the book button, `Ctrl+E`): headings,
+lists, task boxes you can tick, quotes, callouts, code blocks, tables and frontmatter,
+in a centred column. Links to websites open in the browser, links to other Markdown
+files open in a new tab. The parser comes from Carnet, its sibling notes app. Each tab
+remembers which view it shows.
 
 The **Document** sidebar shows the filename and location, language, encoding,
 line endings, indentation settings and text statistics. Syntax coloring is
@@ -57,7 +65,13 @@ window), line numbers and a highlight on the line being edited.
 Lucarne opens local UTF-8 text up to 256 KiB. It retains the UTF-8 BOM, existing line separators (including mixed
 endings) and the presence or absence of a final newline. Enter uses the first
 line-ending style found in the file. File reads and atomic saves run off the UI
-thread, and a file changed on disk can be saved to a separate path with Save As.
+thread.
+
+Lucarne watches open files. When another program changes one, a tab without unsaved
+edits reloads it, keeping the cursor and the undo history (undo goes back to the text
+before the reload). A tab with unsaved edits asks whether to reload and lose them;
+otherwise Save As keeps the edited copy. **Reload** (`F5`) re-reads the file at any
+time.
 
 Closing the window keeps open tabs, unsaved edits, cursor positions, preferences
 and recent files in `$XDG_STATE_HOME/lucarne/session.json`
@@ -97,12 +111,13 @@ LUCARNE_USE_LUCIOLE_PALETTE=1 ./build/lucarne
 
 ## Build the Arch/CachyOS package
 
-From the project root, create the local source archive and run `makepkg`:
+From the project root, create the local source archive and run `makepkg` with the
+meson and ninja pinned in `mise.toml` (the other build dependencies come from pacman):
 
 ```sh
-tar -czf packaging/arch/lucarne-0.2.2.tar.gz --transform='s,^,lucarne-0.2.2/,' \
+tar -czf packaging/arch/lucarne-0.4.0.tar.gz --transform='s,^,lucarne-0.4.0/,' \
   meson.build src assets subprojects/luciole.wrap subprojects/packagefiles tests LICENSE README.md
-makepkg -D packaging/arch
+PKGDEST=$PWD/dist mise exec -- makepkg -D packaging/arch -Cfd
 ```
 
 The recipe takes Lucarne's source from this local archive and verifies the

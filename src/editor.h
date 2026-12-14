@@ -4,6 +4,7 @@
 #include "core/timer_manager.h"
 #include "render/animation/animation_manager.h"
 #include "render/scene/input_dispatcher.h"
+#include "ui/palette.h"
 #include "ui/signal.h"
 #include "wayland/toplevel_surface.h"
 
@@ -31,6 +32,11 @@ struct _XdpPortal;
 
 namespace lucarne {
 
+namespace md {
+struct Block;
+struct Run;
+} // namespace md
+
 class Editor {
 public:
   Editor(WaylandConnection& connection, RenderContext& renderer, TextInputService& textInput,
@@ -42,7 +48,7 @@ public:
 private:
   // Style::controlHeightSm + 2 * Style::spaceSm; shared by the header and the tab strip in it.
   static constexpr float headerHeight = 48.0F;
-  enum class Action { New, Open, Save, SaveAs, Undo, Redo, Close, Quit, Info, Preferences, Recents, Find, Replace, Rename };
+  enum class Action { New, Open, Save, SaveAs, Undo, Redo, Close, Quit, Info, Preferences, Recents, Find, Replace, Rename, Reading, Reload };
   enum class Panel { None, Info, Preferences, Recents };
   struct Tab {
     TabState state;
@@ -51,6 +57,14 @@ private:
     Button* close = nullptr;
     InputArea* select = nullptr;
     Input* input = nullptr;
+    // Watches the file on disk; replaced when the tab's file changes.
+    std::unique_ptr<GFileMonitor, void (*)(GFileMonitor*)> monitor{nullptr, +[](GFileMonitor* monitor) {
+      g_file_monitor_cancel(monitor); // a cancelled monitor emits nothing more
+      g_object_unref(monitor);
+    }};
+    std::filesystem::path watched;
+    // The disk revision already reloaded, offered or refused, so it is not offered again.
+    std::optional<FileVersion> seen;
   };
   struct DialogChoice {
     std::string text;
@@ -98,8 +112,8 @@ private:
   void refreshTab(Tab& tab);
   void restoreSession();
   void queueSession();
-  void persistSession();
-  void quit();
+  void persistSession(bool keepTabs = true);
+  void quit(bool keepTabs = true);
   void remember(const std::filesystem::path& path);
   void drainOpenFiles();
   void openNow(std::filesystem::path path);
@@ -124,6 +138,24 @@ private:
   void beginRename(Tab* tab);
   void finishRename(bool keep);
   void layoutRename();
+  // Reading view (editor_reader.cpp).
+  void buildReader();
+  bool markdown(const Tab& tab) const;
+  bool reading() const;
+  void setReading(bool on);
+  void showView();
+  void rebuildReader(bool keepScroll = true);
+  void addRuns(Flex& parent, const std::vector<md::Run>& runs, float fontSize, bool bold, ColorRole color);
+  void addBlock(Flex& parent, const md::Block& block);
+  void openLink(const std::string& target);
+  void toggleTask(int line);
+  bool readerKey(std::uint32_t sym, std::uint32_t modifiers);
+  // Changes made by other programs (editor_files.cpp).
+  void watchTabs();
+  void scheduleDiskCheck();
+  void checkDisk();
+  void reloadTab(Tab* tab, bool confirmed = false);
+  void applyReload(Tab& tab, Document document);
 
   WaylandConnection& m_connection;
   ToplevelSurface m_surface;
@@ -153,6 +185,10 @@ private:
   Button* m_open = nullptr;
   Button* m_save = nullptr;
   Button* m_more = nullptr;
+  Button* m_readButton = nullptr;
+  ScrollView* m_reader = nullptr;
+  Timer m_diskTimer;
+  bool m_diskPending = false;
   Box* m_menuFrame = nullptr;
   InputArea* m_menuDismiss = nullptr;
   ContextMenuControl* m_menu = nullptr;

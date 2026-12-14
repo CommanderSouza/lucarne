@@ -31,6 +31,9 @@ struct SaveError {
   std::optional<FileVersion> existingTarget;
 };
 
+// The file's current metadata, when it differs from the version Lucarne last read or wrote.
+// Empty when the file is unchanged or cannot be reached.
+std::optional<struct stat> changedOnDisk(const FileVersion& version);
 std::expected<Document, std::string> readDocument(const std::filesystem::path& path);
 std::expected<FileVersion, SaveError> saveDocument(
     const std::filesystem::path& path, std::string_view text, bool bom,

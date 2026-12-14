@@ -1,6 +1,7 @@
 #pragma once
 
 #include "session.h"
+#include "ui/palette.h"
 
 #include <utility>
 
@@ -10,6 +11,8 @@ using Match = std::pair<std::size_t, std::size_t>;
 
 Language languageFor(const std::filesystem::path& path);
 std::string_view languageName(Language language);
+// The palette role's current colour as "#rrggbb", for Pango markup.
+std::string paletteHex(ColorRole role);
 std::string syntaxMarkup(Language language, std::string_view text);
 std::vector<Match> findMatches(std::string_view text, std::string_view phrase, bool matchCase);
 std::string changeEndings(std::string_view text, std::string_view ending);

@@ -14,6 +14,7 @@
 #include <chrono>
 #include <cmath>
 #include <linux/input-event-codes.h>
+#include <span>
 
 namespace lucarne {
 namespace {
@@ -405,6 +406,9 @@ void Editor::addTab(TabState state) {
     sync();
     updatePanel();
     updateSearch(false);
+    if (tab == &this->tab() && reading()) {
+      rebuildReader();
+    }
     queueSession();
   });
   input->setOnViewChanged([this] {
@@ -444,6 +448,8 @@ void Editor::selectTab(std::size_t index) {
     refreshTab(*entry);
   }
   m_editor->setEnabled(m_sessionReady && !m_opening && !m_chooser);
+  showView();
+  scheduleDiskCheck();
   setStatus("");
   focusEditor();
   m_editor->restoreDocumentScroll(tab().state.scrollX, tab().state.scrollY);
@@ -478,6 +484,11 @@ void Editor::closeTab(Tab* tab) {
 }
 
 void Editor::removeTab(std::size_t index) {
+  if (m_tabs.size() == 1) {
+    // Closing the last tab closes Lucarne; the next start opens an empty tab.
+    quit(false);
+    return;
+  }
   cancelTabDrag();
   const auto [x, y] = m_editor->documentScroll();
   tab().state.scrollX = x;
@@ -490,14 +501,10 @@ void Editor::removeTab(std::size_t index) {
     m_lastTabClick = nullptr;
   }
   m_tabs.erase(m_tabs.begin() + index);
-  if (m_tabs.empty()) {
-    addTab();
-  } else {
-    if (index < m_selected) {
-      --m_selected;
-    }
-    selectTab(std::min(m_selected, m_tabs.size() - 1));
+  if (index < m_selected) {
+    --m_selected;
   }
+  selectTab(std::min(m_selected, m_tabs.size() - 1));
 }
 
 void Editor::setDocument(Document document) {
@@ -514,6 +521,7 @@ void Editor::setDocument(Document document) {
     m_editor->selectRange(0, 0);
     configureTab(tab());
     m_editor->restoreDocumentScroll(0, 0);
+    showView();
     sync();
     updatePanel();
     updateSearch(false);
@@ -529,10 +537,12 @@ void Editor::queueSession() {
   }
 }
 
-void Editor::persistSession() {
-  SessionData data{.tabs = {}, .recent = m_recent, .view = m_view, .selected = m_selected};
-  data.tabs.reserve(m_tabs.size());
-  for (const auto& tab : m_tabs) {
+void Editor::persistSession(bool keepTabs) {
+  SessionData data{.tabs = {}, .recent = m_recent, .view = m_view, .selected = keepTabs ? m_selected : 0};
+  // Without tabs when the last one was closed: the next start opens an empty tab.
+  const std::size_t count = keepTabs ? m_tabs.size() : 0;
+  data.tabs.reserve(count);
+  for (const auto& tab : std::span(m_tabs).first(count)) {
     data.tabs.push_back(tab->state);
     auto& state = data.tabs.back();
     if (!tab->input->composing()) {
@@ -546,12 +556,12 @@ void Editor::persistSession() {
   m_session->queue(std::move(data));
 }
 
-void Editor::quit() {
+void Editor::quit(bool keepTabs) {
   m_dispatcher.setFocus(nullptr);
   m_sessionTimer.stop();
-  persistSession();
+  persistSession(keepTabs);
   const auto checkpoint = m_session->flush();
-  if (!checkpoint && std::ranges::any_of(m_tabs, [](const auto& item) { return item->state.dirty(); })) {
+  if (!checkpoint && keepTabs && std::ranges::any_of(m_tabs, [](const auto& item) { return item->state.dirty(); })) {
     showDialog("Could not save the session", "Save your changed tabs before quitting, or quit without recovering them.",
                {}, {"Quit Without Recovery", [this] {
                  m_sessionReady = false;

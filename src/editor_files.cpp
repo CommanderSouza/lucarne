@@ -80,6 +80,7 @@ void Editor::restoreSession() {
       configureTab(tab());
     }
     m_sessionReady = true;
+    m_diskPending = true; // drafts may have been edited elsewhere while Lucarne was closed
     selectTab(std::min(saved.selected, m_tabs.size() - 1));
   });
 }
@@ -103,6 +104,148 @@ void Editor::drainOpenFiles() {
     m_openQueue.pop_front();
     openNow(std::move(path));
   }
+  if (m_diskPending && !m_working) {
+    checkDisk();
+  }
+}
+
+void Editor::watchTabs() {
+  for (const auto& item : m_tabs) {
+    auto& entry = *item;
+    const auto& document = entry.state.document;
+    const auto target = document.version ? document.version->target : document.path;
+    if (target == entry.watched) {
+      continue;
+    }
+    entry.watched = target;
+    entry.monitor.reset();
+    entry.seen.reset();
+    if (target.empty()) {
+      continue;
+    }
+    GFile* file = g_file_new_for_path(target.c_str());
+    entry.monitor.reset(g_file_monitor_file(file, G_FILE_MONITOR_NONE, nullptr, nullptr));
+    g_object_unref(file);
+    if (entry.monitor) {
+      g_signal_connect(entry.monitor.get(), "changed",
+                       G_CALLBACK(+[](GFileMonitor*, GFile*, GFile*, GFileMonitorEvent, gpointer editor) {
+                         static_cast<Editor*>(editor)->scheduleDiskCheck();
+                       }), this);
+    }
+  }
+}
+
+void Editor::scheduleDiskCheck() {
+  // Programs often write a file in several steps; look once they have settled.
+  m_diskTimer.start(std::chrono::milliseconds(300), [this] {
+    m_diskPending = true;
+    drainOpenFiles();
+  });
+}
+
+void Editor::checkDisk() {
+  m_diskPending = false;
+  for (const auto& item : m_tabs) {
+    auto& entry = *item;
+    const auto& version = entry.state.document.version;
+    if (!version || (entry.seen && !changedOnDisk(*entry.seen))) {
+      continue;
+    }
+    const auto latest = changedOnDisk(*version);
+    if (!latest) {
+      continue;
+    }
+    if (!entry.state.dirty()) {
+      // Nothing to lose: take the new text. One reload at a time; its end looks again.
+      entry.seen = FileVersion{version->target, *latest};
+      reloadTab(&entry, true);
+      return;
+    }
+    if (&entry == &tab()) {
+      // Edited here and there: ask once per revision on disk. Other tabs ask when shown.
+      entry.seen = FileVersion{version->target, *latest};
+      showDialog("File changed on disk",
+                 displayName(entry.state) + " was changed by another program. Reload it and lose the edits made "
+                 "here, or keep editing and use Save As to keep your copy.",
+                 {}, {"Reload", [this, tab = &entry] { reloadTab(tab, true); }});
+      return;
+    }
+  }
+}
+
+void Editor::reloadTab(Tab* tab, bool confirmed) {
+  const auto path = tab->state.document.path;
+  if (path.empty()) {
+    setStatus("This tab has not been saved to a file yet.");
+    return;
+  }
+  if (tab->state.dirty() && !confirmed) {
+    showDialog("Reload from disk?", "The edits made in this tab since it was last saved will be lost.",
+               {}, {"Reload", [this, tab] { reloadTab(tab, true); }});
+    return;
+  }
+  startJob([path] { return readDocument(path); }, [this, tab](std::expected<Document, std::string> result) {
+    m_diskPending = true; // go on with other tabs that changed
+    const auto entry = std::ranges::find_if(m_tabs, [tab](const auto& item) { return item.get() == tab; });
+    if (entry == m_tabs.end()) {
+      return;
+    }
+    if (result) {
+      applyReload(*tab, std::move(*result));
+    } else {
+      setStatus("Could not reload " + displayName(tab->state) + ". " + result.error(), true);
+    }
+  });
+}
+
+void Editor::applyReload(Tab& entry, Document document) {
+  auto& state = entry.state;
+  auto& input = *entry.input;
+  const std::string& before = state.document.text;
+  const std::string& after = document.text;
+  input.setLineEnding(document.lineEnding);
+  if (before != after) {
+    // Replace only the part that differs, so the cursor, scroll and undo history stay useful.
+    auto prefix = static_cast<std::size_t>(std::ranges::mismatch(before, after).in1 - before.begin());
+    while (prefix > 0 && prefix < before.size() && (static_cast<unsigned char>(before[prefix]) & 0xC0) == 0x80) {
+      --prefix;
+    }
+    std::size_t suffix = 0;
+    while (suffix < before.size() - prefix && suffix < after.size() - prefix
+           && before[before.size() - 1 - suffix] == after[after.size() - 1 - suffix]) {
+      ++suffix;
+    }
+    while (suffix > 0 && (static_cast<unsigned char>(before[before.size() - suffix]) & 0xC0) == 0x80) {
+      --suffix;
+    }
+    const auto end = before.size() - suffix;
+    const auto inserted = after.size() - suffix - prefix;
+    const auto place = [&](std::size_t at) {
+      return at <= prefix ? at : at >= end ? at - end + prefix + inserted : prefix + inserted;
+    };
+    const auto cursor = place(input.cursorOffset());
+    const auto anchor = place(input.anchorOffset());
+    const auto [x, y] = input.documentScroll();
+    input.replaceRange(prefix, end, std::string_view(after).substr(prefix, inserted));
+    input.selectRange(anchor, cursor);
+    input.restoreDocumentScroll(x, y);
+  }
+  state.document.version = std::move(document.version);
+  state.document.lineEnding = std::move(document.lineEnding);
+  state.document.bom = document.bom;
+  state.savedText = state.document.text;
+  state.savedBom = document.bom;
+  refreshTab(entry);
+  if (&entry == &tab()) {
+    m_lineStartsDirty = true;
+    m_editor->refreshHighlight();
+    updatePanel();
+    if (reading()) {
+      rebuildReader();
+    }
+    setStatus("Reloaded from disk.");
+  }
+  queueSession();
 }
 
 void Editor::chooseFile(bool saveAs) {
