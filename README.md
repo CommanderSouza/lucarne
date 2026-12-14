@@ -115,7 +115,7 @@ From the project root, create the local source archive and run `makepkg` with th
 meson and ninja pinned in `mise.toml` (the other build dependencies come from pacman):
 
 ```sh
-tar -czf packaging/arch/lucarne-0.4.0.tar.gz --transform='s,^,lucarne-0.4.0/,' \
+tar -czf packaging/arch/lucarne-0.4.1.tar.gz --transform='s,^,lucarne-0.4.1/,' \
   meson.build src assets subprojects/luciole.wrap subprojects/packagefiles tests LICENSE README.md
 PKGDEST=$PWD/dist mise exec -- makepkg -D packaging/arch -Cfd
 ```
