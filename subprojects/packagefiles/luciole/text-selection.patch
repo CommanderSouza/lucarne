@@ -1,0 +1,219 @@
+diff --git a/lib/render/core/renderer.h b/lib/render/core/renderer.h
+index acf3578..3de03ae 100644
+--- a/lib/render/core/renderer.h
++++ b/lib/render/core/renderer.h
+@@ -60,6 +60,17 @@ struct TextCharSpan {
+   float right = 0.0F;
+ };
+ 
++// One character of laid-out text: its bytes in the plain text and its box, with x from the text
++// origin and y from the first line's baseline (the point a TextNode is positioned at).
++struct TextLayoutChar {
++  std::size_t byte = 0;
++  std::size_t length = 0;
++  float x = 0.0F;
++  float y = 0.0F;
++  float width = 0.0F;
++  float height = 0.0F;
++};
++
+ struct TextMetrics {
+   float width = 0.0F;
+   float left = 0.0F;
+@@ -123,6 +134,16 @@ public:
+   ) {
+     outSpans.clear();
+   }
++  // The text laid out as drawn (markup applied, wrapped at maxWidth): its plain text and every
++  // character's box, for selecting text. Leaves both empty when the renderer cannot shape text.
++  virtual void measureTextLayout(
++      std::string_view /*text*/, float /*fontSize*/, const TextFont& /*font*/, float /*maxWidth*/, int /*maxLines*/,
++      TextAlign /*align*/, TextEllipsize /*ellipsize*/, bool /*useMarkup*/, std::string& outPlain,
++      std::vector<TextLayoutChar>& outChars
++  ) {
++    outPlain.clear();
++    outChars.clear();
++  }
+   virtual TextMetrics measureGlyph(char32_t codepoint, float fontSize) = 0;
+   virtual TextureManager& textureManager() = 0;
+   // Shared off-thread image decoder; every file-backed Image loads through it. Null only in measurement stubs.
+diff --git a/lib/render/render_context.cpp b/lib/render/render_context.cpp
+index a4ea66a..1b52e97 100644
+--- a/lib/render/render_context.cpp
++++ b/lib/render/render_context.cpp
+@@ -267,6 +267,16 @@ void RenderContext::measureTextCursorStopsWrappedScaled(
+   m_textRenderer.measureCursorStopsWrapped(scale, text, fontSize, byteOffsets, maxWidth, outStops, font);
+ }
+ 
++void RenderContext::measureTextLayoutScaled(
++    float scale, std::string_view text, float fontSize, const TextFont& font, float maxWidth, int maxLines,
++    TextAlign align, TextEllipsize ellipsize, bool useMarkup, std::string& outPlain,
++    std::vector<TextLayoutChar>& outChars
++) {
++  m_textRenderer.measureLayout(
++      scale, text, fontSize, font, maxWidth, maxLines, align, ellipsize, useMarkup, outPlain, outChars
++  );
++}
++
+ void RenderContext::measureTextCharSpansScaled(
+     float scale, std::string_view text, float fontSize, const std::vector<std::size_t>& byteOffsets,
+     std::vector<TextCharSpan>& outSpans, const TextFont& font
+diff --git a/lib/render/render_context.h b/lib/render/render_context.h
+index ef44ee2..5541539 100644
+--- a/lib/render/render_context.h
++++ b/lib/render/render_context.h
+@@ -84,6 +84,11 @@ private:
+       float scale, std::string_view text, float fontSize, const std::vector<std::size_t>& byteOffsets,
+       std::vector<TextCharSpan>& outSpans, const TextFont& font
+   );
++  void measureTextLayoutScaled(
++      float scale, std::string_view text, float fontSize, const TextFont& font, float maxWidth, int maxLines,
++      TextAlign align, TextEllipsize ellipsize, bool useMarkup, std::string& outPlain,
++      std::vector<TextLayoutChar>& outChars
++  );
+   TextMetrics measureGlyphScaled(float scale, char32_t codepoint, float fontSize);
+ 
+   bool makeCurrentNoSurface();
+diff --git a/lib/render/render_target.cpp b/lib/render/render_target.cpp
+index f351451..34b87c7 100644
+--- a/lib/render/render_target.cpp
++++ b/lib/render/render_target.cpp
+@@ -67,6 +67,17 @@ void ScaledRenderer::measureTextCharSpans(
+   );
+ }
+ 
++void ScaledRenderer::measureTextLayout(
++    std::string_view text, float fontSize, const TextFont& font, float maxWidth, int maxLines, TextAlign align,
++    TextEllipsize ellipsize, bool useMarkup, std::string& outPlain, std::vector<TextLayoutChar>& outChars
++) {
++  assert(m_context != nullptr && "ScaledRenderer text layout without a bound RenderContext");
++  m_context->measureTextLayoutScaled(
++      currentScale(), text, fontSize * currentTextScale(), font, maxWidth, maxLines, align, ellipsize, useMarkup,
++      outPlain, outChars
++  );
++}
++
+ TextMetrics ScaledRenderer::measureGlyph(char32_t codepoint, float fontSize) {
+   assert(m_context != nullptr && "ScaledRenderer measureGlyph without a bound RenderContext");
+   return m_context->measureGlyphScaled(currentScale(), codepoint, fontSize);
+diff --git a/lib/render/render_target.h b/lib/render/render_target.h
+index 7f8e7b4..7ff36e0 100644
+--- a/lib/render/render_target.h
++++ b/lib/render/render_target.h
+@@ -57,6 +57,10 @@ public:
+       std::string_view text, float fontSize, const std::vector<std::size_t>& byteOffsets,
+       std::vector<TextCharSpan>& outSpans, const TextFont& font = {}
+   ) override;
++  void measureTextLayout(
++      std::string_view text, float fontSize, const TextFont& font, float maxWidth, int maxLines, TextAlign align,
++      TextEllipsize ellipsize, bool useMarkup, std::string& outPlain, std::vector<TextLayoutChar>& outChars
++  ) override;
+   TextMetrics measureGlyph(char32_t codepoint, float fontSize) override;
+   TextureManager& textureManager() override;
+   AsyncTextureCache* asyncTextureCache() noexcept override;
+diff --git a/lib/render/text/cairo_text_renderer.cpp b/lib/render/text/cairo_text_renderer.cpp
+index cbbdde7..838506e 100644
+--- a/lib/render/text/cairo_text_renderer.cpp
++++ b/lib/render/text/cairo_text_renderer.cpp
+@@ -745,6 +745,43 @@ void CairoTextRenderer::measureCursorStopsWrapped(
+   g_object_unref(layout);
+ }
+ 
++void CairoTextRenderer::measureLayout(
++    float contentScale, std::string_view text, float fontSize, const TextFont& font, float maxWidth, int maxLines,
++    TextAlign align, TextEllipsize ellipsize, bool useMarkup, std::string& outPlain,
++    std::vector<TextLayoutChar>& outChars
++) {
++  maybeSyncFontConfig();
++  outPlain.clear();
++  outChars.clear();
++  if (m_pangoContext == nullptr || text.empty()) {
++    return;
++  }
++  // The same layout as the draw path, so the boxes match the rendered pixels.
++  PangoLayout* layout =
++      buildLayout(contentScale, text, fontSize, font, maxWidth * contentScale, maxLines, align, ellipsize, useMarkup);
++  outPlain = pango_layout_get_text(layout);
++  PangoRectangle logical{};
++  pango_layout_get_extents(layout, nullptr, &logical);
++  const int baseline = pango_layout_get_baseline(layout);
++  const float scale = 1.0F / (static_cast<float>(PANGO_SCALE) * contentScale);
++  auto* iter = pango_layout_get_iter(layout);
++  do {
++    const auto index = static_cast<std::size_t>(pango_layout_iter_get_index(iter));
++    if (index >= outPlain.size()) {
++      continue; // the end of a line, or of the text
++    }
++    PangoRectangle box{};
++    pango_layout_iter_get_char_extents(iter, &box);
++    const auto* start = outPlain.c_str() + index;
++    const auto length = static_cast<std::size_t>(g_utf8_next_char(start) - start);
++    outChars.push_back({index, length, static_cast<float>(box.x - logical.x) * scale,
++                        static_cast<float>(box.y - baseline) * scale, static_cast<float>(box.width) * scale,
++                        static_cast<float>(box.height) * scale});
++  } while (pango_layout_iter_next_char(iter));
++  pango_layout_iter_free(iter);
++  g_object_unref(layout);
++}
++
+ void CairoTextRenderer::measureCharSpans(
+     float contentScale, std::string_view text, float fontSize, const std::vector<std::size_t>& byteOffsets,
+     std::vector<TextCharSpan>& outSpans, const TextFont& font
+diff --git a/lib/render/text/cairo_text_renderer.h b/lib/render/text/cairo_text_renderer.h
+index 6261689..3932c40 100644
+--- a/lib/render/text/cairo_text_renderer.h
++++ b/lib/render/text/cairo_text_renderer.h
+@@ -83,6 +83,11 @@ public:
+       float contentScale, std::string_view text, float fontSize, const std::vector<std::size_t>& byteOffsets,
+       float maxWidth, std::vector<TextCursorStop>& outStops, const TextFont& font = {}
+   );
++  void measureLayout(
++      float contentScale, std::string_view text, float fontSize, const TextFont& font, float maxWidth, int maxLines,
++      TextAlign align, TextEllipsize ellipsize, bool useMarkup, std::string& outPlain,
++      std::vector<TextLayoutChar>& outChars
++  );
+   void measureCharSpans(
+       float contentScale, std::string_view text, float fontSize, const std::vector<std::size_t>& byteOffsets,
+       std::vector<TextCharSpan>& outSpans, const TextFont& font = {}
+diff --git a/lib/ui/controls/label.cpp b/lib/ui/controls/label.cpp
+index cedfaba..f01d535 100644
+--- a/lib/ui/controls/label.cpp
++++ b/lib/ui/controls/label.cpp
+@@ -84,6 +84,16 @@ void Label::setFontFeatures(std::string features) {
+   m_measureCached = false;
+ }
+ 
++void Label::measureLayout(Renderer& renderer, std::string& outPlain, std::vector<TextLayoutChar>& outChars) const {
++  renderer.measureTextLayout(m_textNode->text(), m_textNode->fontSize(), m_textNode->font(), m_textNode->maxWidth(),
++                             m_textNode->maxLines(), m_textNode->textAlign(), m_textNode->ellipsize(),
++                             m_textNode->useMarkup(), outPlain, outChars);
++  for (auto& box : outChars) {
++    box.x += m_textNode->x();
++    box.y += m_textNode->y();
++  }
++}
++
+ void Label::setTabWidth(int columns) {
+   if (m_textNode->font().tabWidth != columns) {
+     m_textNode->setTabWidth(columns);
+diff --git a/lib/ui/controls/label.h b/lib/ui/controls/label.h
+index 652bc68..c5016c0 100644
+--- a/lib/ui/controls/label.h
++++ b/lib/ui/controls/label.h
+@@ -11,6 +11,7 @@
+ #include <optional>
+ #include <string>
+ #include <string_view>
++#include <vector>
+ 
+ class Renderer;
+ 
+@@ -85,6 +86,8 @@ public:
+   float textWrapWidth() const noexcept { return m_textNode->maxWidth(); }
+ 
+   void measure(Renderer& renderer);
++  // The drawn text and its character boxes in this label's coordinates, for selecting text.
++  void measureLayout(Renderer& renderer, std::string& outPlain, std::vector<TextLayoutChar>& outChars) const;
+ 
+ private:
+   // Labels opt out of hit-testing by default; a tooltip needs hits to reach the label.

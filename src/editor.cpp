@@ -254,6 +254,7 @@ void Editor::layout() {
     m_reader->setViewportPaddingH(Style::spaceSm);
     m_reader->content()->setPadding(0.0F, side - Style::spaceSm, 0.0F, side - Style::spaceSm);
     m_reader->arrange(renderer, {0, 0, editorWidth, bodyHeight});
+    m_selection.relayout(renderer);
   }
   if (m_sidebar->visible()) {
     m_sidebar->arrange(renderer, {editorWidth, bodyTop, sidebarWidth, bodyHeight});

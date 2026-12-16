@@ -4,6 +4,8 @@
 #include "text_tools.h"
 
 #include "core/deferred_call.h"
+#include "core/text_clipboard.h"
+#include "cursor-shape-v1-client-protocol.h"
 #include "core/input/key_modifiers.h"
 #include "ui/builders.h"
 #include "ui/controls/button.h"
@@ -12,6 +14,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <linux/input-event-codes.h>
 #include <xkbcommon/xkbcommon.h>
 
 // The reading view: a Markdown tab shown rendered, with the same block layout as Carnet's.
@@ -105,6 +108,32 @@ void Editor::buildReader() {
   reader->content()->setGap(Style::spaceSm);
   reader->setVisible(false);
   m_editorLayer->addChild(std::move(reader));
+  // The scroll view's viewport holds the whole document, so a press anywhere on it but a link
+  // lands here: dragging selects text instead of dragging the page. The wheel and the scrollbar
+  // still scroll.
+  auto* viewport = static_cast<InputArea*>(m_reader->content()->parent());
+  viewport->setCursorShape(WP_CURSOR_SHAPE_DEVICE_V1_SHAPE_TEXT);
+  viewport->setOnMotion([this, viewport](const InputArea::PointerData& event) {
+    if (m_readerDragging) {
+      // Motion events carry local coordinates only.
+      float x = 0.0F;
+      float y = 0.0F;
+      Node::absolutePosition(viewport, x, y);
+      m_selection.drag(m_surface.renderTarget().renderer(), x + event.localX, y + event.localY);
+      m_surface.requestLayout();
+    }
+  });
+  viewport->setOnPress([this](const InputArea::PointerData& event) {
+    if (event.button != BTN_LEFT) {
+      return;
+    }
+    m_readerDragging = event.pressed;
+    if (event.pressed) {
+      m_dispatcher.setFocus(nullptr); // Ctrl+C now copies the selection
+      m_selection.press(m_surface.renderTarget().renderer(), event.sceneX, event.sceneY, event.time);
+      m_surface.requestLayout();
+    }
+  });
 }
 
 bool Editor::markdown(const Tab& tab) const {
@@ -142,6 +171,7 @@ void Editor::showView() {
     rebuildReader(false);
   } else {
     // Free the rendered blocks; they are rebuilt when the view opens again.
+    m_selection.reset();
     auto& content = *m_reader->content();
     while (!content.children().empty()) {
       content.removeChild(content.children().back().get());
@@ -153,6 +183,7 @@ void Editor::showView() {
 
 void Editor::rebuildReader(bool keepScroll) {
   const float offset = keepScroll ? m_reader->scrollOffset() : 0.0F;
+  m_selection.reset(); // the labels go with the old view
   auto& content = *m_reader->content();
   while (!content.children().empty()) {
     content.removeChild(content.children().back().get());
@@ -178,6 +209,7 @@ void Editor::rebuildReader(bool keepScroll) {
     }
     addBlock(*list, block);
   }
+  m_selection.collect(content);
   m_reader->setScrollOffset(offset);
   m_surface.requestLayout();
 }
@@ -338,6 +370,7 @@ void Editor::addBlock(Flex& parent, const md::Block& block) {
                              .fill = colorSpecFromRole(ColorRole::SurfaceContainerLow), .styleRadius = Style::radiusMd});
     for (std::size_t r = 0; r < block.rows.size(); ++r) {
       auto line = ui::row({.align = FlexAlign::Start, .gap = Style::spaceMd, .padding = Style::spaceXs});
+      m_selection.setRowJoin(line.get(), "\t"); // cells copy as tab-separated values
       for (const auto& cell : block.rows[r]) {
         auto content = ui::column({.align = FlexAlign::Stretch, .flexGrow = 1.0F});
         addRuns(*content, cell, body * 0.94F, r == 0, ColorRole::OnSurface);
@@ -355,13 +388,14 @@ void Editor::addBlock(Flex& parent, const md::Block& block) {
     auto card = ui::column({.align = FlexAlign::Stretch, .gap = Style::spaceXs, .padding = Style::spaceMd,
                             .fill = colorSpecFromRole(ColorRole::SurfaceContainerLow), .styleRadius = Style::radiusMd});
     for (const auto& [name, value] : block.properties) {
-      card->addChild(ui::row({.align = FlexAlign::Start, .gap = Style::spaceMd},
+      auto* row = card->addChild(ui::row({.align = FlexAlign::Start, .gap = Style::spaceMd},
                              ui::label({.text = name, .fontSize = Style::fontSizeCaption,
                                         .color = colorSpecFromRole(ColorRole::OnSurfaceVariant), .width = 130.0F,
                                         .maxLines = 1, .ellipsize = TextEllipsize::End}),
                              ui::label({.text = value, .fontSize = Style::fontSizeCaption,
                                         .color = colorSpecFromRole(ColorRole::OnSurface), .maxLines = 4,
                                         .flexGrow = 1.0F})));
+      m_selection.setRowJoin(row, ": "); // a property copies as it is written
     }
     parent.addChild(std::move(card));
     break;
@@ -436,6 +470,20 @@ void Editor::openLink(const std::string& target) {
 }
 
 bool Editor::readerKey(std::uint32_t sym, std::uint32_t modifiers) {
+  if (modifiers == KeyMod::Ctrl && (sym == XKB_KEY_c || sym == XKB_KEY_C)) {
+    auto* clipboard = Input::textClipboard();
+    auto text = m_selection.text(m_surface.renderTarget().renderer());
+    if (!clipboard || text.empty()) {
+      return false;
+    }
+    clipboard->setClipboardText(std::move(text));
+    return true;
+  }
+  if (modifiers == KeyMod::Ctrl && (sym == XKB_KEY_a || sym == XKB_KEY_A)) {
+    m_selection.selectAll(m_surface.renderTarget().renderer());
+    m_surface.requestLayout();
+    return true;
+  }
   if (modifiers & ~KeyMod::Shift) {
     return false;
   }

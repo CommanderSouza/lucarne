@@ -51,7 +51,8 @@ FileChooser portal. On Umbriel this can be
 Markdown documents have a **reading view** (the book button, `Ctrl+E`): headings,
 lists, task boxes you can tick, quotes, callouts, code blocks, tables and frontmatter,
 in a centred column. Links to websites open in the browser, links to other Markdown
-files open in a new tab. The parser comes from Carnet, its sibling notes app. Each tab
+files open in a new tab. Select text with the mouse (drag, double-click a word,
+triple-click a paragraph) and copy it with `Ctrl+C`; `Ctrl+A` selects everything. The parser comes from Carnet, its sibling notes app. Each tab
 remembers which view it shows.
 
 The **Document** sidebar shows the filename and location, language, encoding,

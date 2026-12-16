@@ -1,5 +1,6 @@
 #pragma once
 
+#include "reader_selection.h"
 #include "session.h"
 #include "core/timer_manager.h"
 #include "render/animation/animation_manager.h"
@@ -190,6 +191,8 @@ private:
   Button* m_more = nullptr;
   Button* m_readButton = nullptr;
   ScrollView* m_reader = nullptr;
+  ReaderSelection m_selection;
+  bool m_readerDragging = false;
   Timer m_diskTimer;
   bool m_diskPending = false;
   Box* m_menuFrame = nullptr;
