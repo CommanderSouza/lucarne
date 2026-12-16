@@ -7,6 +7,6 @@ Exec=lucarne -- %F
 Icon=local.lucarne.Editor
 Terminal=false
 Categories=Utility;TextEditor;
-MimeType=text/plain;
+MimeType=text/plain;text/tab-separated-values;text/csv;
 Keywords=Text;Editor;Notes;Plain Text;
 StartupNotify=true

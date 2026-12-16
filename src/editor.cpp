@@ -6,6 +6,7 @@
 #include "core/input/key_symbols.h"
 #include "lucarne_config.h"
 #include "core/deferred_call.h"
+#include "table_view.h"
 #include "text_tools.h"
 #include "ui/builders.h"
 #include "ui/controls/context_menu.h"
@@ -227,7 +228,15 @@ void Editor::layout() {
 
   const auto [line, column] = lineColumn(tab().state.document.text, m_editor->cursorOffset(),
                                          tab().state.options.tabWidth);
-  m_position->setText(reading() ? std::string("Reading view") : std::format("Ln {}, Col {}", line, column));
+  if (!reading()) {
+    m_position->setText(std::format("Ln {}, Col {}", line, column));
+  } else if (m_table->visible()) {
+    const auto rows = m_table->rowCount();
+    m_position->setText(std::format("{} row{}, {} column{}", rows, rows == 1 ? "" : "s", m_table->columnCount(),
+                                    m_table->columnCount() == 1 ? "" : "s"));
+  } else {
+    m_position->setText("Reading view");
+  }
   m_position->measure(renderer);
   const float positionWidth = m_position->width();
   float footer = m_position->height() + 2 * edge;
@@ -255,6 +264,9 @@ void Editor::layout() {
     m_reader->content()->setPadding(0.0F, side - Style::spaceSm, 0.0F, side - Style::spaceSm);
     m_reader->arrange(renderer, {0, 0, editorWidth, bodyHeight});
     m_selection.relayout(renderer);
+  }
+  if (m_table->visible()) {
+    m_table->arrange(renderer, {margin, edge, std::max(1.0F, editorWidth - 2 * margin), std::max(1.0F, bodyHeight - edge)});
   }
   if (m_sidebar->visible()) {
     m_sidebar->arrange(renderer, {editorWidth, bodyTop, sidebarWidth, bodyHeight});

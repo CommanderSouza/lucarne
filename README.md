@@ -37,7 +37,9 @@ FileChooser portal. On Umbriel this can be
 | `Ctrl+Shift+O` | Search recent documents |
 | `Ctrl+S` / `Ctrl+Shift+S` | Save / Save As |
 | `Ctrl+W` | Close tab; prompts before discarding unsaved changes. Closing the last tab quits |
-| `Ctrl+E` | Reading view of a Markdown document, and back to editing |
+| `Ctrl+E` | Reading view of a Markdown document, or table view of a TSV or CSV file, and back to editing |
+| Arrows, `Page Up/Down`, `Home/End` in a table | Move the selected row; click a row to select it |
+| `Ctrl+C` in a table | Copy the selected row, in the file's own format |
 | `F5` | Reload the file from disk |
 | `Ctrl+Q` | Quit and keep the editing session |
 | `Ctrl+F` / `Ctrl+H` | Find / Find and Replace |
@@ -54,6 +56,12 @@ in a centred column. Links to websites open in the browser, links to other Markd
 files open in a new tab. Select text with the mouse (drag, double-click a word,
 triple-click a paragraph) and copy it with `Ctrl+C`; `Ctrl+A` selects everything. The parser comes from Carnet, its sibling notes app. Each tab
 remembers which view it shows.
+
+TSV and CSV files have a **table view** (the table button, `Ctrl+E`): the header row stays
+at the top while the rows scroll, every other row is shaded, and each column is sized from
+its contents. Only the rows on screen are drawn, so files with thousands of rows scroll
+smoothly. CSV follows RFC 4180, so quoted fields may hold commas, quotes and line breaks.
+The footer shows the number of rows and columns. Editing stays in the text view.
 
 The **Document** sidebar shows the filename and location, language, encoding,
 line endings, indentation settings and text statistics. Syntax coloring is

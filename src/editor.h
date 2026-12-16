@@ -2,6 +2,7 @@
 
 #include "reader_selection.h"
 #include "session.h"
+#include "table.h"
 #include "core/timer_manager.h"
 #include "render/animation/animation_manager.h"
 #include "render/scene/input_dispatcher.h"
@@ -32,6 +33,8 @@ struct PointerEvent;
 struct _XdpPortal;
 
 namespace lucarne {
+
+class TableView;
 
 namespace md {
 struct Block;
@@ -145,6 +148,8 @@ private:
   // Reading view (editor_reader.cpp).
   void buildReader();
   bool markdown(const Tab& tab) const;
+  // .tsv and .csv files read as a table (automatic language only).
+  std::optional<table::Format> tableFormat(const Tab& tab) const;
   bool reading() const;
   void setReading(bool on);
   void showView();
@@ -191,6 +196,7 @@ private:
   Button* m_more = nullptr;
   Button* m_readButton = nullptr;
   ScrollView* m_reader = nullptr;
+  TableView* m_table = nullptr;
   ReaderSelection m_selection;
   bool m_readerDragging = false;
   Timer m_diskTimer;

@@ -1,6 +1,7 @@
 #include "editor.h"
 
 #include "markdown.h"
+#include "table_view.h"
 #include "text_tools.h"
 
 #include "core/deferred_call.h"
@@ -17,7 +18,8 @@
 #include <linux/input-event-codes.h>
 #include <xkbcommon/xkbcommon.h>
 
-// The reading view: a Markdown tab shown rendered, with the same block layout as Carnet's.
+// The reading view: a Markdown tab shown rendered, with the same block layout as Carnet's, or a
+// TSV or CSV file shown as a table.
 
 namespace lucarne {
 namespace {
@@ -108,6 +110,10 @@ void Editor::buildReader() {
   reader->content()->setGap(Style::spaceSm);
   reader->setVisible(false);
   m_editorLayer->addChild(std::move(reader));
+  auto table = std::make_unique<TableView>();
+  m_table = table.get();
+  m_table->setVisible(false);
+  m_editorLayer->addChild(std::move(table));
   // The scroll view's viewport holds the whole document, so a press anywhere on it but a link
   // lands here: dragging selects text instead of dragging the page. The wheel and the scrollbar
   // still scroll.
@@ -141,13 +147,20 @@ bool Editor::markdown(const Tab& tab) const {
   return (choice == Language::Auto ? languageFor(tab.state.document.path) : choice) == Language::Markdown;
 }
 
+std::optional<table::Format> Editor::tableFormat(const Tab& tab) const {
+  if (tab.state.options.language != Language::Auto) {
+    return std::nullopt;
+  }
+  return table::formatFor(tab.state.document.path.string());
+}
+
 bool Editor::reading() const {
-  return tab().state.reading && markdown(tab());
+  return tab().state.reading && (markdown(tab()) || tableFormat(tab()));
 }
 
 void Editor::setReading(bool on) {
-  if (on && !markdown(tab())) {
-    setStatus("The reading view is for Markdown documents.");
+  if (on && !markdown(tab()) && !tableFormat(tab())) {
+    setStatus("The reading view is for Markdown, TSV and CSV documents.");
     return;
   }
   if (on && m_searchBar->visible()) {
@@ -160,12 +173,14 @@ void Editor::setReading(bool on) {
 
 void Editor::showView() {
   const bool read = reading();
-  const bool available = markdown(tab());
+  const bool table = tableFormat(tab()).has_value();
+  const bool available = markdown(tab()) || table;
   m_readButton->setVisible(available);
-  m_readButton->setGlyph(read ? "pencil" : "book");
-  m_readButton->setTooltip(read ? "Edit (Ctrl+E)" : "Reading view (Ctrl+E)");
+  m_readButton->setGlyph(read ? "pencil" : table ? "table" : "book");
+  m_readButton->setTooltip(read ? "Edit (Ctrl+E)" : table ? "Table view (Ctrl+E)" : "Reading view (Ctrl+E)");
   m_editor->setVisible(!read);
-  m_reader->setVisible(read);
+  m_reader->setVisible(read && !table);
+  m_table->setVisible(read && table);
   if (read) {
     m_dispatcher.setFocus(nullptr);
     rebuildReader(false);
@@ -176,12 +191,18 @@ void Editor::showView() {
     while (!content.children().empty()) {
       content.removeChild(content.children().back().get());
     }
+    m_table->setText({}, table::Format::Tsv, {}, static_cast<float>(m_view.fontSize));
     focusEditor();
   }
   m_surface.requestLayout();
 }
 
 void Editor::rebuildReader(bool keepScroll) {
+  if (const auto format = tableFormat(tab())) {
+    m_table->setText(tab().state.document.text, *format, m_view.font, static_cast<float>(m_view.fontSize));
+    m_surface.requestLayout();
+    return;
+  }
   const float offset = keepScroll ? m_reader->scrollOffset() : 0.0F;
   m_selection.reset(); // the labels go with the old view
   auto& content = *m_reader->content();
@@ -470,6 +491,9 @@ void Editor::openLink(const std::string& target) {
 }
 
 bool Editor::readerKey(std::uint32_t sym, std::uint32_t modifiers) {
+  if (m_table->visible()) {
+    return m_table->key(sym, modifiers);
+  }
   if (modifiers == KeyMod::Ctrl && (sym == XKB_KEY_c || sym == XKB_KEY_C)) {
     auto* clipboard = Input::textClipboard();
     auto text = m_selection.text(m_surface.renderTarget().renderer());
