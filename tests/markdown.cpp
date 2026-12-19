@@ -38,6 +38,30 @@ int main() {
   check(blocks[10].kind == Block::Kind::Rule, "rule");
   check(parseInline("a < b & c", colors)[0].markup == "a &lt; b &amp; c", "escaping");
 
+  // Emphasis: spaced stars and underscores inside words stay text.
+  const auto plain = [&](std::string_view source) {
+    std::string out;
+    for (const auto& run : parseInline(source, colors)) {
+      out += run.markup;
+    }
+    return out;
+  };
+  check(plain("2 * 3 * 4") == "2 * 3 * 4", "spaced stars are not emphasis");
+  check(plain("my_file_name.txt") == "my_file_name.txt", "underscores inside a word are not emphasis");
+  check(plain("an _italic_ word") == "an <i>italic</i> word", "underscore emphasis");
+  check(plain("a *b* and **c**") == "a <i>b</i> and <b>c</b>", "star emphasis");
+  const auto url = parseInline("See https://example.org/a.", colors);
+  check(url.size() == 3 && url[1].target == "https://example.org/a" && url[2].markup == ".",
+        "sentence punctuation after a bare link");
+  check(parse("```\r\nline\r\n```\r\n", colors)[0].code == "line", "CR LF inside code blocks");
+
+  // Only the box after the marker flips, not brackets later in the item.
+  check(toggleTask("- [ ] fix [ ] in text\n", 0) == "- [x] fix [ ] in text\n", "box before text brackets");
+  check(toggleTask("  - [x] fix [ ] later", 0) == "  - [ ] fix [ ] later", "done box with brackets later");
+  check(toggleTask("1. [ ] first\r\n", 0) == "1. [x] first\r\n", "ordered task with CR LF");
+  check(toggleTask("text [ ] here", 0) == "text [ ] here", "not a list item");
+  check(toggleTask("- [-] cancelled", 0) == "- [ ] cancelled", "any mark counts as done");
+
   const auto toggled = toggleTask(text, 9);
   check(toggled.find("- [x] open task") != std::string::npos, "toggle on");
   check(toggleTask(toggled, 9).find("- [ ] open task") != std::string::npos, "toggle off");

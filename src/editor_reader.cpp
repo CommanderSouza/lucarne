@@ -41,7 +41,7 @@ std::string plainText(std::string_view markup) {
     } else if (c == '>') {
       tag = false;
     } else if (!tag) {
-      if (c == '&') {
+      if (c == '&' && markup.find(';', i) != std::string_view::npos) {
         const auto end = markup.find(';', i);
         const auto entity = markup.substr(i, end - i + 1);
         out += entity == "&lt;" ? "<" : entity == "&gt;" ? ">" : entity == "&amp;" ? "&"

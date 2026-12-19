@@ -48,6 +48,14 @@ int indentOf(std::string_view line) {
   return columns;
 }
 
+bool isSpace(char c) {
+  return c == ' ' || c == '\t' || c == '\n' || c == '\r';
+}
+
+bool isWordChar(unsigned char c) {
+  return std::isalnum(c) || c >= 0x80;
+}
+
 bool isTagChar(unsigned char c) {
   return std::isalnum(c) || c == '_' || c == '-' || c == '/' || c >= 0x80;
 }
@@ -81,6 +89,29 @@ struct InlineParser {
         emit(rest.substr(open.size(), end - open.size()));
         i += end + close.size();
         return true;
+      };
+      // Emphasis as people write it: "2 * 3 * 4" and snake_case_names stay plain text. The text
+      // inside must not start or end with a space, and underscores do not work inside a word.
+      const auto emphasis = [&](std::string_view mark, auto&& emit) {
+        if (!rest.starts_with(mark) || rest.size() <= mark.size() || isSpace(rest[mark.size()])) {
+          return false;
+        }
+        const bool underscore = mark.front() == '_';
+        if (underscore && i > 0 && isWordChar(static_cast<unsigned char>(text[i - 1]))) {
+          return false;
+        }
+        for (auto end = rest.find(mark, mark.size() + 1); end != std::string_view::npos;
+             end = rest.find(mark, end + 1)) {
+          const auto after = end + mark.size();
+          if (isSpace(rest[end - 1]) || (after < rest.size() && rest[after] == mark.front())
+              || (underscore && after < rest.size() && isWordChar(static_cast<unsigned char>(rest[after])))) {
+            continue;
+          }
+          emit(rest.substr(mark.size(), end - mark.size()));
+          i += after;
+          return true;
+        }
+        return false;
       };
       const auto styled = [&](const char* tag) {
         return [this, tag](std::string_view inner) {
@@ -136,9 +167,13 @@ struct InlineParser {
         }
       }
       if (rest.starts_with("http://") || rest.starts_with("https://")) {
-        auto end = rest.find_first_of(" \t)>");
+        auto end = rest.find_first_of(" \t\n)>");
         if (end == std::string_view::npos) {
           end = rest.size();
+        }
+        // Punctuation that ends the sentence is not part of the address.
+        while (end > 8 && std::string_view(".,;:!?'\"").find(rest[end - 1]) != std::string_view::npos) {
+          --end;
         }
         flush();
         runs.push_back({Run::Kind::Url, escape(rest.substr(0, end)), std::string(rest.substr(0, end))});
@@ -157,8 +192,8 @@ struct InlineParser {
         i += end;
         continue;
       }
-      if (wrapped("**", "**", styled("b")) || wrapped("__", "__", styled("b")) || wrapped("~~", "~~", styled("s"))
-          || wrapped("*", "*", styled("i")) || wrapped("_", "_", styled("i"))) {
+      if (emphasis("**", styled("b")) || emphasis("__", styled("b")) || wrapped("~~", "~~", styled("s"))
+          || emphasis("*", styled("i")) || emphasis("_", styled("i"))) {
         continue;
       }
       if (wrapped("==", "==", [this](std::string_view inner) {
@@ -300,7 +335,11 @@ std::vector<Block> parse(std::string_view text, const Colors& colors) {
       Block code{.kind = Block::Kind::Code, .line = lineNumber, .title = language};
       std::string fenceLanguage;
       for (++index; index < lines.size() && !fence(lines[index], fenceLanguage); ++index) {
-        code.code += std::string(lines[index]) + "\n";
+        auto codeLine = lines[index];
+        if (codeLine.ends_with('\r')) {
+          codeLine.remove_suffix(1);
+        }
+        code.code += std::string(codeLine) + "\n";
       }
       if (!code.code.empty()) {
         code.code.pop_back();
@@ -465,14 +504,26 @@ std::string toggleTask(std::string_view text, int line) {
     }
     ++start;
   }
-  const auto end = std::min(out.find('\n', start), out.size());
-  const auto open = out.find("[ ]", start);
-  const auto done = out.find_first_of("xX", start);
-  if (open != std::string::npos && open < end) {
-    out[open + 1] = 'x';
-  } else if (done != std::string::npos && done < end && done > start && out[done - 1] == '[' && out[done + 1] == ']') {
-    out[done] = ' ';
+  // The box sits right after the list marker: "- [ ] ", "* [x] ", "1. [ ] ". Brackets later in
+  // the item's text are left alone.
+  std::size_t at = out.find_first_not_of(" \t", start);
+  if (at == std::string::npos) {
+    return out;
   }
+  if (out[at] == '-' || out[at] == '*' || out[at] == '+') {
+    ++at;
+  } else {
+    const auto digits = out.find_first_not_of("0123456789", at);
+    if (digits == at || digits == std::string::npos || (out[digits] != '.' && out[digits] != ')')) {
+      return out;
+    }
+    at = digits + 1;
+  }
+  if (at + 4 > out.size() || out[at] != ' ' || out[at + 1] != '[' || out[at + 3] != ']'
+      || (at + 4 < out.size() && out[at + 4] != ' ' && out[at + 4] != '\r' && out[at + 4] != '\n')) {
+    return out;
+  }
+  out[at + 2] = out[at + 2] == ' ' ? 'x' : ' ';
   return out;
 }
 
