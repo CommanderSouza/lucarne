@@ -59,17 +59,49 @@ std::string paletteHex(ColorRole role) {
   return std::format("#{:02x}{:02x}{:02x}", byte(color.r), byte(color.g), byte(color.b));
 }
 
-Language languageFor(const std::filesystem::path& path) {
+Language languageFor(const std::filesystem::path& path, std::string_view text) {
   auto extension = path.extension().string();
   std::ranges::transform(extension, extension.begin(), [](char c) { return g_ascii_tolower(c); });
+  const auto name = path.filename().string();
   if (extension == ".md" || extension == ".markdown" || extension == ".mdown") return Language::Markdown;
   if (extension == ".json" || extension == ".jsonc") return Language::Json;
   if (extension == ".toml" || extension == ".yaml" || extension == ".yml" || extension == ".ini"
-      || extension == ".conf" || extension == ".desktop") return Language::Configuration;
-  if (extension == ".fish" || extension == ".sh" || extension == ".bash" || extension == ".zsh") return Language::Shell;
+      || extension == ".conf" || extension == ".cfg" || extension == ".desktop" || extension == ".service"
+      || extension == ".timer" || extension == ".socket" || extension == ".mount" || extension == ".path"
+      || name == ".gitconfig" || name == ".gitmodules" || name == ".editorconfig") return Language::Configuration;
+  if (extension == ".fish" || extension == ".sh" || extension == ".bash" || extension == ".zsh"
+      || name == "PKGBUILD" || name == ".bashrc" || name == ".bash_profile" || name == ".profile"
+      || name == ".zshrc" || name == ".zprofile") return Language::Shell;
   if (extension == ".py" || extension == ".pyw") return Language::Python;
   if (extension == ".c" || extension == ".h" || extension == ".cpp" || extension == ".hpp"
       || extension == ".cc" || extension == ".cxx") return Language::Cpp;
+  if (extension.empty() && text.starts_with("#!")) {
+    // "#!/bin/sh", "#!/usr/bin/env fish", "#!/usr/bin/python3 -u": the interpreter's name.
+    auto line = text.substr(2, text.find_first_of("\r\n") - 2);
+    const auto words = [&line] {
+      std::vector<std::string_view> out;
+      for (std::size_t at = 0; at < line.size();) {
+        const auto start = line.find_first_not_of(" \t", at);
+        if (start == std::string_view::npos) break;
+        const auto end = std::min(line.find_first_of(" \t", start), line.size());
+        out.push_back(line.substr(start, end - start));
+        at = end;
+      }
+      return out;
+    }();
+    std::string_view interpreter;
+    for (const auto word : words) {
+      const auto base = word.substr(word.rfind('/') + 1);
+      if (base != "env" && !base.starts_with('-')) {
+        interpreter = base;
+        break;
+      }
+    }
+    if (interpreter.starts_with("python")) return Language::Python;
+    for (const auto shell : {"sh", "bash", "zsh", "fish", "dash", "ksh"}) {
+      if (interpreter == shell) return Language::Shell;
+    }
+  }
   return Language::Plain;
 }
 

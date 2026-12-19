@@ -9,7 +9,8 @@ namespace lucarne {
 
 using Match = std::pair<std::size_t, std::size_t>;
 
-Language languageFor(const std::filesystem::path& path);
+// From the file name, then from a "#!" first line in `text` for scripts without an extension.
+Language languageFor(const std::filesystem::path& path, std::string_view text = {});
 std::string_view languageName(Language language);
 // The palette role's current colour as "#rrggbb", for Pango markup.
 std::string paletteHex(ColorRole role);

@@ -427,7 +427,7 @@ void Editor::addTab(TabState state) {
   input->setLineEnding(tab->state.document.lineEnding);
   input->setHighlight([tab](std::string_view value) {
     const auto choice = tab->state.options.language;
-    return syntaxMarkup(choice == Language::Auto ? languageFor(tab->state.document.path) : choice, value);
+    return syntaxMarkup(choice == Language::Auto ? languageFor(tab->state.document.path, value) : choice, value);
   });
   configureTab(*tab);
   input->setValue(tab->state.document.text);
@@ -437,7 +437,10 @@ void Editor::addTab(TabState state) {
   input->setOnChange([this, tab](const std::string& text) {
     tab->state.document.text = text;
     m_lineStartsDirty = true;
-    if (!m_working) {
+    if (text.size() > maxFileBytes) {
+      // Typing has no cap, but opening does: say so before the file is saved this big.
+      setStatus("This document is over 256 KiB. Lucarne can save it, but not open it again.", true);
+    } else if (!m_working) {
       setStatus("");
     }
     sync();

@@ -322,7 +322,7 @@ void Editor::updatePanel() {
   const auto& opts = state.options;
   const auto& doc = state.document;
   if (m_panel == Panel::Info) {
-    const auto detected = languageFor(doc.path);
+    const auto detected = languageFor(doc.path, doc.text);
     if (detected != m_detectedLanguage) {
       m_detectedLanguage = detected;
       m_language->setOptions(languageOptions(detected));

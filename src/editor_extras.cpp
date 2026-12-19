@@ -81,8 +81,9 @@ void Editor::layoutEditorExtras(Renderer& renderer, float x, float y, float widt
   if (numbers && m_lineStartsDirty) {
     m_lineStarts.assign(1, 0);
     const auto& text = m_editor->value();
+    // LF, CR LF and classic Mac CR all end a line, as in the Ln, Col counter.
     for (std::size_t i = 0; i < text.size(); ++i) {
-      if (text[i] == '\n') {
+      if (text[i] == '\n' || (text[i] == '\r' && (i + 1 == text.size() || text[i + 1] != '\n'))) {
         m_lineStarts.push_back(i + 1);
       }
     }
