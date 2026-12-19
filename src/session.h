@@ -58,6 +58,9 @@ struct SessionData {
   std::vector<std::filesystem::path> recent;
   ViewOptions view;
   std::size_t selected = 0;
+  // Set by load() when part of the saved session could not be read: a copy of the file as it
+  // was, kept before Lucarne writes over it.
+  std::filesystem::path damagedCopy;
 };
 
 class SessionStore {

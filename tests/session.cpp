@@ -2,6 +2,7 @@
 
 #include <cstdlib>
 #include <fstream>
+#include <iterator>
 #include <glib.h>
 #include <memory>
 #include <print>
@@ -86,6 +87,23 @@ int main() {
             "View preferences or recent files were lost");
     require(!saveDocument(path, named.document.text, false, path, named.document.version, {}),
             "Restoring a draft allowed overwriting an external edit");
+
+    // A damaged entry costs only itself, and the file is kept before it is written over.
+    {
+      std::ifstream in(statePath, std::ios::binary);
+      std::string json{std::istreambuf_iterator<char>(in), {}};
+      const auto second = json.find("\"path\"", json.find("\"path\"") + 1);
+      require(second != std::string::npos, "Fixture has fewer tabs than expected");
+      json.replace(second, 6, "\"path\":7,\"x\"");
+      std::ofstream(statePath, std::ios::binary | std::ios::trunc) << json;
+      const auto partial = SessionStore().load();
+      require(partial.tabs.size() == 2 && partial.tabs[1].name == "draft", "One bad tab lost the others");
+      require(!partial.view.wrap && partial.recent == latest.recent, "One bad tab lost the preferences");
+      require(partial.damagedCopy == scratch.path / "lucarne/session.damaged.json"
+              && fs::file_size(partial.damagedCopy) == json.size(), "The damaged session was not kept");
+      std::ofstream(statePath, std::ios::binary | std::ios::trunc) << "{\"version\":1,\"tabs\":[";
+      require(!SessionStore().load().damagedCopy.empty(), "A cut-off session was not kept");
+    }
   } catch (const std::exception& error) {
     std::println(stderr, "{}", error.what());
     return EXIT_FAILURE;

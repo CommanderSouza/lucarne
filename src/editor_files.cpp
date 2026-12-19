@@ -82,6 +82,10 @@ void Editor::restoreSession() {
     m_sessionReady = true;
     m_diskPending = true; // drafts may have been edited elsewhere while Lucarne was closed
     selectTab(std::min(saved.selected, m_tabs.size() - 1));
+    if (!saved.damagedCopy.empty()) {
+      setStatus("Part of the last session could not be restored. The saved session is kept in "
+                + saved.damagedCopy.string() + ".", true);
+    }
   });
 }
 

@@ -174,31 +174,46 @@ SessionData SessionStore::load() const {
     return data;
   }
   const std::unique_ptr<char, decltype(&g_free)> bytes(raw, g_free);
+  // One unreadable entry costs that entry only; the rest of the session is still restored.
+  bool damaged = false;
+  const auto report = [&damaged](const char* what, const std::exception& exception) {
+    g_printerr("lucarne: could not restore %s: %s\n", what, exception.what());
+    damaged = true;
+  };
   try {
     const auto state = Json::parse(bytes.get(), bytes.get() + length);
     if (state.value("version", 0) != 1) {
-      return data;
+      throw std::runtime_error("unknown session version");
     }
-    const auto& view = state.at("view");
-    data.view.font = view.value("font", std::string("monospace"));
-    data.view.fontSize = std::clamp(view.value("fontSize", 15), 9, 36);
-    data.view.wrap = view.value("wrap", true);
-    data.view.showMargin = view.value("showMargin", false);
-    data.view.marginColumn = std::clamp(view.value("marginColumn", 80), 20, 240);
-    data.view.scrollbar = view.value("scrollbar", true);
-    data.view.lineNumbers = view.value("lineNumbers", false);
-    data.view.highlightLine = view.value("highlightLine", true);
+    try {
+      const auto& view = state.at("view");
+      data.view.font = view.value("font", std::string("monospace"));
+      data.view.fontSize = std::clamp(view.value("fontSize", 15), 9, 36);
+      data.view.wrap = view.value("wrap", true);
+      data.view.showMargin = view.value("showMargin", false);
+      data.view.marginColumn = std::clamp(view.value("marginColumn", 80), 20, 240);
+      data.view.scrollbar = view.value("scrollbar", true);
+      data.view.lineNumbers = view.value("lineNumbers", false);
+      data.view.highlightLine = view.value("highlightLine", true);
+    } catch (const std::exception& exception) {
+      data.view = {};
+      report("the preferences", exception);
+    }
     const auto selected = state.value("selected", std::size_t{});
     std::size_t index = 0;
     for (const auto& entry : state.at("tabs")) {
       if (data.tabs.size() >= maxTabs) {
         break;
       }
-      if (auto tab = readTab(entry)) {
-        if (index <= selected) {
-          data.selected = data.tabs.size();
+      try {
+        if (auto tab = readTab(entry)) {
+          if (index <= selected) {
+            data.selected = data.tabs.size();
+          }
+          data.tabs.push_back(std::move(*tab));
         }
-        data.tabs.push_back(std::move(*tab));
+      } catch (const std::exception& exception) {
+        report("a tab", exception);
       }
       ++index;
     }
@@ -206,10 +221,22 @@ SessionData SessionStore::load() const {
       if (data.recent.size() >= maxRecents) {
         break;
       }
-      data.recent.push_back(decodePath(entry.get<std::string>()));
+      try {
+        data.recent.push_back(decodePath(entry.get<std::string>()));
+      } catch (const std::exception& exception) {
+        report("a recent document", exception);
+      }
     }
   } catch (const std::exception& exception) {
-    g_printerr("lucarne: could not fully restore the session: %s\n", exception.what());
+    report("the session", exception);
+  }
+  if (damaged) {
+    // The next checkpoint replaces the file; keep what could not be read for the user.
+    const auto copy = m_path.parent_path() / "session.damaged.json";
+    if (g_file_set_contents_full(copy.c_str(), bytes.get(), static_cast<gssize>(length),
+                                 G_FILE_SET_CONTENTS_CONSISTENT, 0600, nullptr)) {
+      data.damagedCopy = copy;
+    }
   }
   return data;
 }
