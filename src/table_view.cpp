@@ -149,7 +149,7 @@ bool TableView::key(std::uint32_t sym, std::uint32_t modifiers) {
     if (!clipboard || !m_selected) {
       return false;
     }
-    clipboard->setClipboardText(table::joinRow(m_table.rows[*m_selected + 1], m_format));
+    clipboard->setClipboardText(table::joinRow(m_table.rows[*m_selected + 1], m_format, m_table.separator));
     return true;
   }
   if (modifiers != 0) {

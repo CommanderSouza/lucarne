@@ -38,6 +38,16 @@ int main() {
   check(csv.rows[1][1] == "said \"hi\"\nthen left", "doubled quote and line break");
   check(csv.rows[2][0].empty() && csv.rows[2][1].empty(), "empty fields");
 
+  // Semicolon CSV, as spreadsheets write it where the comma is the decimal mark.
+  const auto semicolon = parse("Produto;Preço;Nota\nCafé;12,50;\"a; b\"\nPão;3,20;\n", Format::Csv);
+  check(semicolon.separator == ';' && semicolon.columns == 3, "semicolon separator found");
+  check(semicolon.rows[1][1] == "12,50" && semicolon.rows[1][2] == "a; b", "commas kept in semicolon files");
+  check(joinRow(semicolon.rows[1], Format::Csv, semicolon.separator) == "Café;12,50;\"a; b\"",
+        "semicolon row copies with semicolons");
+  check(csv.separator == ',' && parse("\"a;b\",c\n", Format::Csv).separator == ',',
+        "quoted semicolons do not count");
+  check(parse("one\ntwo\n", Format::Csv).separator == ',', "single column stays comma");
+
   // Copying a row writes it back in the file's format.
   check(joinRow({"a", "b c"}, Format::Tsv) == "a\tb c", "tsv row");
   check(joinRow({"Smith, J", "said \"hi\"", "x"}, Format::Csv) == "\"Smith, J\",\"said \"\"hi\"\"\",x", "csv row quoting");

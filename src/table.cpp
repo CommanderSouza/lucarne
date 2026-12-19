@@ -20,12 +20,36 @@ std::optional<Format> formatFor(std::string_view path) {
   return std::nullopt;
 }
 
+namespace {
+// Counts the commas and semicolons outside quotes in the first record; ties go to the semicolon,
+// since a semicolon file's decimals ("1,5") add commas to every row.
+char csvSeparator(std::string_view text) {
+  std::size_t commas = 0;
+  std::size_t semicolons = 0;
+  bool quoted = false;
+  for (const char c : text) {
+    if (c == '"') {
+      quoted = !quoted;
+    } else if (!quoted && (c == '\n' || c == '\r')) {
+      if (commas || semicolons) {
+        break;
+      }
+    } else if (!quoted) {
+      commas += c == ',';
+      semicolons += c == ';';
+    }
+  }
+  return semicolons && semicolons >= commas ? ';' : ',';
+}
+} // namespace
+
 Table parse(std::string_view text, Format format) {
   Table table;
   if (text.starts_with("\xEF\xBB\xBF")) {
     text.remove_prefix(3); // spreadsheet exports often start with a byte order mark
   }
-  const char separator = format == Format::Tsv ? '\t' : ',';
+  const char separator = format == Format::Tsv ? '\t' : csvSeparator(text);
+  table.separator = separator;
   std::vector<std::string> row;
   std::string field;
   bool quoted = false;     // inside a quoted CSV field
@@ -81,14 +105,17 @@ Table parse(std::string_view text, Format format) {
   return table;
 }
 
-std::string joinRow(const std::vector<std::string>& row, Format format) {
+std::string joinRow(const std::vector<std::string>& row, Format format, char separator) {
+  if (!separator) {
+    separator = format == Format::Tsv ? '\t' : ',';
+  }
   std::string out;
   for (std::size_t i = 0; i < row.size(); ++i) {
     if (i > 0) {
-      out += format == Format::Tsv ? '\t' : ',';
+      out += separator;
     }
     const auto& cell = row[i];
-    if (format == Format::Csv && cell.find_first_of(",\"\r\n") != std::string::npos) {
+    if (format == Format::Csv && cell.find_first_of(std::string{separator, '"', '\r', '\n'}) != std::string::npos) {
       out += '"';
       for (const char c : cell) {
         out += c == '"' ? std::string("\"\"") : std::string(1, c);
