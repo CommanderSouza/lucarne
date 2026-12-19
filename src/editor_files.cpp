@@ -379,9 +379,9 @@ void Editor::openNow(fs::path path) {
   });
 }
 
-void Editor::saveFile(fs::path path, std::optional<FileVersion> approved) {
+void Editor::saveFile(fs::path path, std::optional<FileVersion> approved, bool recreate) {
   const auto& document = tab().state.document;
-  if (path == document.path && !document.version) {
+  if (path == document.path && !document.version && !recreate) {
     m_afterSave.reset();
     setStatus("The original revision is unavailable. Use Save As to keep a copy.", true);
     sync();
@@ -405,7 +405,9 @@ void Editor::saveFile(fs::path path, std::optional<FileVersion> approved) {
   }
   const bool bom = document.bom;
   setStatus("Saving…");
-  startJob([path, snapshot, bom, currentPath = document.path, version = document.version,
+  auto version = recreate ? std::nullopt : document.version;
+  auto currentPath = recreate ? fs::path{} : document.path;
+  startJob([path, snapshot, bom, currentPath = std::move(currentPath), version = std::move(version),
             approved = std::move(approved), openTargets = std::move(openTargets)]
             -> std::expected<FileVersion, SaveError> {
     std::error_code error;
@@ -422,6 +424,11 @@ void Editor::saveFile(fs::path path, std::optional<FileVersion> approved) {
                    {}, {"Replace", [this, path, target = std::move(*result.error().existingTarget)] {
                      saveFile(path, target);
                    }});
+      } else if (result.error().missing) {
+        setStatus("");
+        showDialog("File no longer exists", displayName(tab().state) + " was deleted or moved by another program. "
+                   "Save it again at the same place, or use Save As to choose another.",
+                   {}, {"Save", [this, path] { saveFile(path, {}, true); }});
       } else {
         m_afterSave.reset();
         setStatus("Could not save the file. " + result.error().message, true);

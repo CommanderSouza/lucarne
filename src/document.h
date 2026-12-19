@@ -29,8 +29,12 @@ struct Document {
 struct SaveError {
   std::string message;
   std::optional<FileVersion> existingTarget;
+  // The file this document was read from is gone: deleted, or moved away by another program.
+  bool missing = false;
 };
 
+// Saving the document over `current` checks that nobody changed the file since; with no
+// `current`, the destination must not exist yet unless `approved` names the version to replace.
 // The file's current metadata, when it differs from the version Lucarne last read or wrote.
 // Empty when the file is unchanged or cannot be reached.
 std::optional<struct stat> changedOnDisk(const FileVersion& version);

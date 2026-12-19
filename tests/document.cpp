@@ -6,6 +6,7 @@
 #include <iterator>
 #include <print>
 #include <stdexcept>
+#include <sys/stat.h>
 
 namespace fs = std::filesystem;
 using lucarne::readDocument;
@@ -86,6 +87,34 @@ int main() {
     require(saveDocument(copy, "draft 2", false, file, doc->version, latest->version).has_value(),
             "Confirmed replacement failed");
     require(read(copy) == "draft 2", "Confirmed replacement saved incorrect text");
+
+    // A new file gets the usual permissions, not the private ones of a temporary file.
+    umask(022);
+    const auto fresh = scratch.path / "fresh.txt";
+    require(saveDocument(fresh, "new", false, {}, {}, {}).has_value(), "Saving a new file failed");
+    struct stat freshInfo {};
+    require(stat(fresh.c_str(), &freshInfo) == 0 && (freshInfo.st_mode & 0777) == 0644,
+            "A new file did not get 0666 less the umask");
+    // An existing file keeps its own permissions.
+    chmod(fresh.c_str(), 0640);
+    auto opened = readDocument(fresh);
+    require(saveDocument(fresh, "again", false, fresh, opened->version, {}).has_value(), "Resave failed");
+    require(stat(fresh.c_str(), &freshInfo) == 0 && (freshInfo.st_mode & 0777) == 0640,
+            "Saving changed the file's permissions");
+
+    // A file deleted on disk is reported as missing, and can be saved again as a new file.
+    opened = readDocument(fresh);
+    fs::remove(fresh);
+    const auto gone = saveDocument(fresh, "kept", false, fresh, opened->version, {});
+    require(!gone && gone.error().missing, "A deleted file was not reported as missing");
+    require(!fs::exists(fresh), "Saving over a deleted file's old version created it");
+    require(saveDocument(fresh, "kept", false, {}, {}, {}).has_value() && read(fresh) == "kept",
+            "Saving a deleted file again failed");
+    // A file changed on disk is not reported as missing.
+    opened = readDocument(fresh);
+    write(fresh, "changed elsewhere");
+    const auto changed = saveDocument(fresh, "mine", false, fresh, opened->version, {});
+    require(!changed && !changed.error().missing, "A changed file was reported as missing");
 
     for (const auto& bytes : {std::string("\xFF\xFE"), std::string("a\0b", 3),
                               std::string(lucarne::maxFileBytes + 1, 'x')}) {

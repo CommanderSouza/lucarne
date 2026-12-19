@@ -2,6 +2,7 @@
 
 #include <array>
 #include <cerrno>
+#include <cstdio>
 #include <cstring>
 #include <fcntl.h>
 #include <glib.h>
@@ -44,6 +45,32 @@ bool stillCurrent(const fs::path& path, const FileVersion& expected) {
   struct stat latest {};
   return fs::canonical(path, error) == expected.target && !error
       && stat(expected.target.c_str(), &latest) == 0 && sameVersion(expected.metadata, latest);
+}
+
+// The permissions a new file gets: 0666 less the process umask, read without changing it
+// (umask() itself is not safe to call from the saving thread).
+mode_t newFileMode() {
+  mode_t mask = 022;
+  if (FILE* status = fopen("/proc/self/status", "re")) {
+    char line[256];
+    while (fgets(line, sizeof line, status)) {
+      unsigned int value = 0;
+      if (std::sscanf(line, "Umask: %o", &value) == 1) {
+        mask = static_cast<mode_t>(value & 0777);
+        break;
+      }
+    }
+    fclose(status);
+  }
+  return 0666 & ~mask;
+}
+
+// Makes a rename in `folder` survive a crash. Failure only loses that guarantee.
+void syncFolder(const fs::path& folder) {
+  FileDescriptor directory(open(folder.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC));
+  if (directory.fd >= 0) {
+    fsync(directory.fd);
+  }
 }
 
 bool writeAll(int fd, std::string_view bytes) {
@@ -140,6 +167,10 @@ std::expected<FileVersion, SaveError> saveDocument(
     expected = &*current;
   }
   if (expected && !stillCurrent(path, *expected)) {
+    std::error_code gone;
+    if (!approved && fs::symlink_status(path, gone).type() == fs::file_type::not_found) {
+      return std::unexpected(SaveError{"The file was deleted or moved by another program.", {}, true});
+    }
     return fail(changed);
   }
   if (error) {
@@ -178,7 +209,7 @@ std::expected<FileVersion, SaveError> saveDocument(
   }
   TemporaryFile cleanup{temporaryName.data()};
   if ((bom && !writeAll(temporary.fd, utf8Bom)) || !writeAll(temporary.fd, text)
-      || (expected && fchmod(temporary.fd, expected->metadata.st_mode & 0777) < 0)
+      || fchmod(temporary.fd, expected ? expected->metadata.st_mode & 0777 : newFileMode()) < 0
       || fsync(temporary.fd) < 0) {
     return fail(systemError());
   }
@@ -195,6 +226,7 @@ std::expected<FileVersion, SaveError> saveDocument(
     return fail(errno == EEXIST ? "The destination appeared while saving. Choose Save As again." : systemError());
   }
   cleanup.name = nullptr;
+  syncFolder(target.parent_path());
   FileVersion saved{.target = std::move(target)};
   if (fstat(temporary.fd, &saved.metadata) < 0) {
     return fail(systemError());

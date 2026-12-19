@@ -134,7 +134,8 @@ private:
   bool indentKey(Tab& tab, std::uint32_t sym, std::uint32_t modifiers);
   void chooseFile(bool saveAs);
   void openFile(std::filesystem::path path);
-  void saveFile(std::filesystem::path path, std::optional<FileVersion> approved = {});
+  // `recreate` saves to a path whose file was deleted on disk, as a new file.
+  void saveFile(std::filesystem::path path, std::optional<FileVersion> approved = {}, bool recreate = false);
   template<class Work, class Done> void startJob(Work work, Done done);
   Tab& tab() { return *m_tabs[m_selected]; }
   const Tab& tab() const { return *m_tabs[m_selected]; }
