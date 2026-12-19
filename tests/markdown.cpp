@@ -38,6 +38,9 @@ int main() {
   check(blocks[10].kind == Block::Kind::Rule, "rule");
   check(parseInline("a < b & c", colors)[0].markup == "a &lt; b &amp; c", "escaping");
 
+  const auto inlineList = parse("---\ntags: [home, list]\n---\nbody\n", colors);
+  check(inlineList[0].properties[0].second == "home, list", "one-line YAML list in frontmatter");
+
   // Emphasis: spaced stars and underscores inside words stay text.
   const auto plain = [&](std::string_view source) {
     std::string out;

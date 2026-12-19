@@ -289,7 +289,6 @@ void Editor::addRuns(Flex& parent, const std::vector<md::Run>& runs, float fontS
     palette.pressed = palette.hover;
     palette.disabled = palette.normal;
     link->setCustomPalette(palette);
-    flow->addChild(ui::label({.text = " ", .fontSize = fontSize}));
   }
   parent.addChild(std::move(flow));
 }

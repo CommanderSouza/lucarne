@@ -298,8 +298,12 @@ std::vector<Block> parse(std::string_view text, const Colors& colors) {
       const auto line = lines[index];
       const auto colon = line.find(':');
       if (colon != std::string_view::npos && indentOf(line) == 0) {
-        properties.properties.emplace_back(std::string(trim(line.substr(0, colon))),
-                                           std::string(trim(line.substr(colon + 1))));
+        auto value = trim(line.substr(colon + 1));
+        // "tags: [home, list]": a YAML list written on one line shows as "home, list".
+        if (value.size() >= 2 && value.front() == '[' && value.back() == ']') {
+          value = trim(value.substr(1, value.size() - 2));
+        }
+        properties.properties.emplace_back(std::string(trim(line.substr(0, colon))), std::string(value));
       } else if (!properties.properties.empty() && !trim(line).empty()) {
         // "  - item" under a key: a YAML list value.
         auto item = trim(line);
