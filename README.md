@@ -36,15 +36,19 @@ FileChooser portal. On Umbriel this can be
 | `Ctrl+O` | Open |
 | `Ctrl+Shift+O` | Search recent documents |
 | `Ctrl+S` / `Ctrl+Shift+S` | Save / Save As |
+| `F2`, or double-click a tab | Rename an unsaved tab |
 | `Ctrl+W` | Close tab; prompts before discarding unsaved changes. Closing the last tab quits |
 | `Ctrl+E` | Reading view of a Markdown document, or table view of a TSV or CSV file, and back to editing |
 | Arrows, `Page Up/Down`, `Home/End` in a table | Move the selected row; click a row to select it |
 | `Ctrl+C` in a table | Copy the selected row, in the file's own format |
+| Arrows, `Page Up/Down`, `Space`, `Home/End` in the reading view | Scroll |
+| `Ctrl+C` / `Ctrl+A` in the reading view | Copy the selected text / select everything |
 | `F5` | Reload the file from disk |
 | `Ctrl+Q` | Quit and keep the editing session |
 | `Ctrl+F` / `Ctrl+H` | Find / Find and Replace |
 | `Enter` / `Shift+Enter` in Find | Next / previous match |
 | `F3` / `Shift+F3` | Next / previous match while Find is open |
+| `Esc` | Close Find, then the sidebar |
 | `Ctrl+,` | Preferences |
 | `Tab` / `Shift+Tab` | Indent / outdent |
 | `Ctrl+A`, `Ctrl+X/C/V` | Select all, cut/copy/paste |
@@ -61,26 +65,32 @@ TSV and CSV files have a **table view** (the table button, `Ctrl+E`): the header
 at the top while the rows scroll, every other row is shaded, and each column is sized from
 its contents. Only the rows on screen are drawn, so files with thousands of rows scroll
 smoothly. CSV follows RFC 4180, so quoted fields may hold commas, quotes and line breaks.
+Files that separate fields with semicolons, as spreadsheets write them where the comma is the
+decimal mark, are read too; the separator is taken from the first row.
 The footer shows the number of rows and columns. Editing stays in the text view.
 
 The **Document** sidebar shows the filename and location, language, encoding,
 line endings, indentation settings and text statistics. Syntax coloring is
 automatic by filename for Markdown, configuration files, JSON, shell scripts,
-Python and C/C++; the language can also be selected per tab. Preferences let
+Python and C/C++, and by the `#!` line for scripts without an extension; the language
+can also be selected per tab. Preferences let
 you choose an installed font from a dropdown and adjust its size, wrapping and
 the right-margin guide, and switch on a scrollbar (shown only when the text is taller than the
 window), line numbers and a highlight on the line being edited.
 
-Lucarne opens local UTF-8 text up to 256 KiB. It retains the UTF-8 BOM, existing line separators (including mixed
+Lucarne opens local UTF-8 text up to 256 KiB; the status line warns when an edited
+document grows past that, since it could not be opened again. It retains the UTF-8 BOM, existing line separators (including mixed
 endings) and the presence or absence of a final newline. Enter uses the first
 line-ending style found in the file. File reads and atomic saves run off the UI
-thread.
+thread; a save is synced to disk before Lucarne reports it, and a new file gets the usual
+permissions (your umask), while an existing one keeps its own.
 
 Lucarne watches open files. When another program changes one, a tab without unsaved
 edits reloads it, keeping the cursor and the undo history (undo goes back to the text
 before the reload). A tab with unsaved edits asks whether to reload and lose them;
 otherwise Save As keeps the edited copy. **Reload** (`F5`) re-reads the file at any
-time.
+time. If another program deletes or moves the file, Save offers to write it again at the
+same place.
 
 Closing the window keeps open tabs, unsaved edits, cursor positions, preferences
 and recent files in `$XDG_STATE_HOME/lucarne/session.json`
@@ -88,6 +98,8 @@ and recent files in `$XDG_STATE_HOME/lucarne/session.json`
 edit and again on quit. It stores unsaved document contents locally in that
 private file. Closing an individual tab explicitly can discard its draft.
 The undo history is kept while a tab is open; it is rebuilt after restarting.
+If part of the session file cannot be read, the rest is restored and the file as it was
+is kept as `session.damaged.json` beside it.
 
 The initial editor surface reshapes the whole buffer and keeps full undo
 snapshots. Files with thousands of lines can be slow to edit even within the
@@ -124,7 +136,7 @@ From the project root, create the local source archive and run `makepkg` with th
 meson and ninja pinned in `mise.toml` (the other build dependencies come from pacman):
 
 ```sh
-tar -czf packaging/arch/lucarne-0.4.1.tar.gz --transform='s,^,lucarne-0.4.1/,' \
+tar -czf packaging/arch/lucarne-0.5.0.tar.gz --transform='s,^,lucarne-0.5.0/,' \
   meson.build src assets subprojects/luciole.wrap subprojects/packagefiles tests LICENSE README.md
 PKGDEST=$PWD/dist mise exec -- makepkg -D packaging/arch -Cfd
 ```
