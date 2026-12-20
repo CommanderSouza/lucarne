@@ -121,6 +121,14 @@ int main() {
       write(file, bytes);
       require(!readDocument(file), "Unsupported file was accepted");
     }
+    // The size limit: 8 MiB opens, with or without a byte order mark; a byte more is refused by name.
+    require(lucarne::maxFileBytes == 8 * 1024 * 1024, "Unexpected size limit");
+    write(file, std::string(lucarne::maxFileBytes, 'x'));
+    require(readDocument(file).has_value(), "A file at the size limit was refused");
+    write(file, "\xEF\xBB\xBF" + std::string(lucarne::maxFileBytes, 'x'));
+    require(readDocument(file).has_value(), "A file at the limit with a byte order mark was refused");
+    write(file, std::string(lucarne::maxFileBytes + 1, 'x'));
+    require(readDocument(file).error() == "Lucarne opens files up to 8 MiB.", "Unclear message for a large file");
   } catch (const std::exception& error) {
     std::println(stderr, "{}", error.what());
     return EXIT_FAILURE;

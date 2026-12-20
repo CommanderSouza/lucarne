@@ -78,8 +78,8 @@ you choose an installed font from a dropdown and adjust its size, wrapping and
 the right-margin guide, and switch on a scrollbar (shown only when the text is taller than the
 window), line numbers and a highlight on the line being edited.
 
-Lucarne opens local UTF-8 text up to 256 KiB; the status line warns when an edited
-document grows past that, since it could not be opened again. It retains the UTF-8 BOM, existing line separators (including mixed
+Lucarne opens local UTF-8 text up to 8 MiB; larger files and binary files are refused with
+a message saying why. It retains the UTF-8 BOM, existing line separators (including mixed
 endings) and the presence or absence of a final newline. Enter uses the first
 line-ending style found in the file. File reads and atomic saves run off the UI
 thread; a save is synced to disk before Lucarne reports it, and a new file gets the usual
@@ -101,9 +101,11 @@ The undo history is kept while a tab is open; it is rebuilt after restarting.
 If part of the session file cannot be read, the rest is restored and the file as it was
 is kept as `session.damaged.json` beside it.
 
-The initial editor surface reshapes the whole buffer and keeps full undo
-snapshots. Files with thousands of lines can be slow to edit even within the
-size limit. Very large files and IDE features are outside this first version.
+The editor lays out and draws only the lines on screen, so files of several megabytes open at
+once and scroll and edit smoothly. Syntax coloring matches again only around each edit, and the
+undo history keeps only what each step changed. A single line of several megabytes (minified
+JSON, for example) is laid out whole on each edit and is slow to change. IDE features are out of
+scope.
 
 ## Noctalia colors
 
@@ -136,7 +138,7 @@ From the project root, create the local source archive and run `makepkg` with th
 meson and ninja pinned in `mise.toml` (the other build dependencies come from pacman):
 
 ```sh
-tar -czf packaging/arch/lucarne-0.5.0.tar.gz --transform='s,^,lucarne-0.5.0/,' \
+tar -czf packaging/arch/lucarne-0.6.0.tar.gz --transform='s,^,lucarne-0.6.0/,' \
   meson.build src assets subprojects/luciole.wrap subprojects/packagefiles tests LICENSE README.md
 PKGDEST=$PWD/dist mise exec -- makepkg -D packaging/arch -Cfd
 ```

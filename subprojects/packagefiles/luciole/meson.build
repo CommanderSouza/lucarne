@@ -19,3 +19,9 @@ foreach name : ['noctalia-tabler.ttf', 'tabler.json', 'tabler-icons-license.txt'
   luciole_fonts += {name: files('lib/assets/fonts' / name)[0]}
 endforeach
 luciole_license = files('LICENSE')[0]
+
+# The editor's paragraph index (visible-rows.patch), for Lucarne's tests.
+luciole_paragraph_index_dep = declare_dependency(
+  include_directories: include_directories('lib'),
+  sources: files('lib/ui/controls/paragraph_index.cpp'),
+)

@@ -1,0 +1,1353 @@
+diff -ruN a/lib/meson.build b/lib/meson.build
+--- a/lib/meson.build	2026-12-20 08:15:47.833954635 -0300
++++ b/lib/meson.build	2026-12-20 08:15:47.855462452 -0300
+@@ -180,6 +180,7 @@
+   'ui/controls/label.cpp',
+   'ui/controls/list_drag.cpp',
+   'ui/controls/list_editor.cpp',
++  'ui/controls/paragraph_index.cpp',
+   'ui/controls/progress_bar.cpp',
+   'ui/controls/ring.cpp',
+   'ui/controls/radio_button.cpp',
+diff -ruN a/lib/render/text/cairo_text_renderer.cpp b/lib/render/text/cairo_text_renderer.cpp
+--- a/lib/render/text/cairo_text_renderer.cpp	2026-12-20 08:15:47.835881178 -0300
++++ b/lib/render/text/cairo_text_renderer.cpp	2026-12-20 08:15:47.847989396 -0300
+@@ -671,6 +671,8 @@
+   // Same layout parameters as the draw path for a wrapping maxLines=0 text
+   // node, so caret geometry matches rendered pixels.
+   PangoLayout* layout = buildLayout(contentScale, text, fontSize, font, maxWidth * contentScale, 0, TextAlign::Start);
++  // An editor needs every row: no line budget, which would ellipsize a paragraph past 500 rows.
++  pango_layout_set_ellipsize(layout, PANGO_ELLIPSIZE_NONE);
+   const float invScale = 1.0F / contentScale;
+   const float pscale = 1.0F / static_cast<float>(PANGO_SCALE);
+   // Input supplies increasing byte offsets. Walk the visual lines once instead of
+diff -ruN a/lib/ui/controls/input.cpp b/lib/ui/controls/input.cpp
+--- a/lib/ui/controls/input.cpp	2026-12-20 08:15:47.837801903 -0300
++++ b/lib/ui/controls/input.cpp	2026-12-20 08:15:47.853469632 -0300
+@@ -31,6 +31,7 @@
+ #include <numbers>
+ #include <optional>
+ #include <string>
++#include <utility>
+ #include <wayland-client-protocol.h>
+ 
+ namespace {
+@@ -65,8 +66,13 @@
+   constexpr float kWheelScrollLines = 3.0F;
+   constexpr float kSelectionLineBreakStubEm = 0.4F;
+   constexpr float kLineYEpsilon = 0.5F;
++  // Multiline: laid-out paragraphs kept before the ones off screen are dropped.
++  constexpr std::size_t kMaxParagraphLayouts = 1024;
+ 
+-  bool sameLineY(float a, float b) noexcept { return std::abs(a - b) < kLineYEpsilon; }
++  // Characters whose average width estimates how many bytes a wrapped row holds.
++  constexpr std::string_view kWidthSample = "the quick brown fox jumps over the lazy dog, 0123456789";
++
++  bool sameLineY(double a, double b) noexcept { return std::abs(a - b) < kLineYEpsilon; }
+ 
+   float chromeScaleForControlHeight(float controlHeight) noexcept {
+     return std::max(0.1F, controlHeight / Style::controlHeight);
+@@ -326,7 +332,7 @@
+         extendPointerSelectionToByteOffset(offset);
+         updateInteractiveGeometry();
+         updateCursorVisibility();
+-        markPaintDirty();
++        markLayoutDirty();
+         revealCursor();
+         notifyTextInputStateChanged(TextInputChangeCause::Other);
+         return;
+@@ -378,7 +384,7 @@
+         return false;
+       }
+       updateInteractiveGeometry();
+-      markPaintDirty();
++      markLayoutDirty();
+       if (m_onViewChanged) {
+         m_onViewChanged();
+       }
+@@ -521,7 +527,7 @@
+   markLayoutDirty();
+ }
+ 
+-void Input::setHighlight(std::function<std::string(std::string_view)> highlight) {
++void Input::setHighlight(std::function<std::string(std::string_view, std::size_t, std::size_t)> highlight) {
+   m_highlight = std::move(highlight);
+   refreshHighlight();
+ }
+@@ -547,18 +553,21 @@
+ }
+ 
+ std::pair<float, float> Input::rowAt(std::size_t byte) {
+-  ensureCursorStopsFresh();
+-  if (!multilineStopsValid()) {
++  if (!paragraphsReady()) {
+     return {kMultilinePadV - m_scrollOffsetY, currentLineHeight()};
+   }
+-  const auto& stop = m_stopRect[stopIndexForByte(byte)];
+-  return {stop.y + kMultilinePadV - m_scrollOffsetY, std::max(1.0F, stop.height)};
++  // Line numbers ask for every paragraph start: answer those from the index, without laying out
++  // paragraphs far from the screen.
++  const std::size_t index = m_paragraphs.indexForByte(byte);
++  if (byte == m_paragraphs[index].start && !m_paragraphLayouts.contains(index)) {
++    return {static_cast<float>(m_paragraphs.top(index) + kMultilinePadV - m_scrollOffsetY), m_emptyRowHeight};
++  }
++  const CaretRect rect = caretRect(byte);
++  return {static_cast<float>(rect.y + kMultilinePadV - m_scrollOffsetY), std::max(1.0F, rect.height)};
+ }
+ 
+ void Input::refreshHighlight() {
+-  m_highlightedText.clear();
+-  m_highlightedMarkup.clear();
+-  updateDisplayText();
++  m_labelSliceDirty = true;
+   markLayoutDirty();
+ }
+ 
+@@ -1086,19 +1095,17 @@
+ 
+   m_stopByte.clear();
+   m_stopX.clear();
+-  m_stopRect.clear();
+   m_charSpans.clear();
+   m_stopByte.push_back(0);
+   m_stopX.push_back(0.0F);
+   m_stopsInLogicalOrder = true;
+   m_stopsBuiltForWidth = documentLayoutWidth();
+-  m_multilineLabelX = 0.0F;
+-  m_contentWidth = 0.0F;
+ 
++  if (m_multiline) {
++    syncParagraphs(renderer);
++    return;
++  }
+   if (m_value.empty()) {
+-    if (m_multiline) {
+-      m_stopRect.push_back(TextCursorStop{0.0F, 0.0F, renderer.fontRowExtent(m_fontSize, m_label->font())});
+-    }
+     return;
+   }
+ 
+@@ -1113,24 +1120,7 @@
+       m_stopX.push_back(maskX);
+     }
+   }
+-  if (m_multiline) {
+-    renderer.measureTextCursorStopsWrapped(
+-        m_value, m_fontSize, m_stopByte, m_stopsBuiltForWidth, m_stopRect, m_label->font()
+-    );
+-    if (m_stopRect.size() != m_stopByte.size()) {
+-      m_stopRect.assign(m_stopByte.size(), TextCursorStop{0.0F, 0.0F, m_fontSize});
+-    }
+-    m_stopX.resize(m_stopRect.size());
+-    for (std::size_t i = 0; i < m_stopRect.size(); ++i) {
+-      m_stopX[i] = m_stopRect[i].x;
+-      m_contentWidth = std::max(m_contentWidth, m_stopX[i]);
+-    }
+-    // The stops are in layout coordinates, but the label draws from its leftmost line: when every line is
+-    // right-aligned (RTL paragraphs in an LTR UI) that line starts inside the viewport.
+-    if (m_wrap && std::ranges::none_of(m_stopRect, [](const auto& stop) { return stop.x == 0; })) {
+-      m_multilineLabelX = renderer.measureText(m_value, m_fontSize, m_label->font(), m_stopsBuiltForWidth).alignOffsetX;
+-    }
+-  } else if (!showPasswordGlyphs) {
++  if (!showPasswordGlyphs) {
+     renderer.measureTextCursorStops(m_value, m_fontSize, m_stopByte, m_stopX, m_label->font());
+     if (m_stopX.size() != m_stopByte.size()) {
+       m_stopX.assign(m_stopByte.size(), 0.0F);
+@@ -1150,6 +1140,189 @@
+   m_textMetricsDirty = false;
+ }
+ 
++bool Input::paragraphsReady() {
++  ensureCursorStopsFresh();
++  return m_renderer != nullptr && !m_textMetricsDirty && m_paragraphs.size() > 0;
++}
++
++void Input::syncParagraphs(Renderer& renderer) {
++  m_paragraphLayouts.clear();
++  m_labelSliceDirty = true;
++  m_paragraphs.setText(m_value);
++  const TextFont& font = m_label->font();
++  const ParagraphMetrics metrics{.width = documentLayoutWidth(), .fontSize = m_fontSize, .font = font};
++  if (metrics != m_paragraphMetrics) {
++    m_paragraphMetrics = metrics;
++    m_paragraphs.invalidate();
++  }
++  // An empty paragraph is one row as tall as a row with a space in it.
++  std::vector<TextCursorStop> row;
++  renderer.measureTextCursorStopsWrapped(" ", m_fontSize, {0}, 0.0F, row, font);
++  m_emptyRowHeight = std::max(1.0F, row.empty() ? renderer.fontRowExtent(m_fontSize, font) : row.front().height);
++  float charsPerRow = 0.0F;
++  if (metrics.width > 0.0F) {
++    const float sampleWidth = renderer.measureText(kWidthSample, m_fontSize, font).width;
++    charsPerRow = metrics.width / std::max(1.0F, sampleWidth / static_cast<float>(kWidthSample.size()));
++  }
++  m_paragraphs.setEstimate(m_emptyRowHeight, charsPerRow);
++}
++
++const Input::ParagraphLayout& Input::paragraphLayout(std::size_t index) {
++  if (const auto it = m_paragraphLayouts.find(index); it != m_paragraphLayouts.end()) {
++    return it->second;
++  }
++  const auto& paragraph = m_paragraphs[index];
++  ParagraphLayout layout;
++  std::vector<std::size_t> offsets;
++  for (std::size_t pos = paragraph.start;; pos = nextCharPos(m_value, pos)) {
++    layout.bytes.push_back(pos);
++    offsets.push_back(pos - paragraph.start);
++    if (pos >= paragraph.end) {
++      break;
++    }
++  }
++  if (paragraph.end > paragraph.start && m_renderer != nullptr) {
++    m_renderer->measureTextCursorStopsWrapped(
++        std::string_view(m_value).substr(paragraph.start, paragraph.end - paragraph.start), m_fontSize, offsets,
++        m_paragraphMetrics.width, layout.stops, m_label->font()
++    );
++  }
++  if (layout.stops.size() != layout.bytes.size()) {
++    layout.stops.assign(layout.bytes.size(), TextCursorStop{0.0F, 0.0F, m_emptyRowHeight});
++  }
++  float width = 0.0F;
++  for (const auto& stop : layout.stops) {
++    width = std::max(width, stop.x);
++  }
++  setParagraphHeight(index, layout.stops.back().y + layout.stops.back().height, width);
++  return m_paragraphLayouts.emplace(index, std::move(layout)).first->second;
++}
++
++void Input::setParagraphHeight(std::size_t index, float height, float width) {
++  const auto& paragraph = m_paragraphs[index];
++  const float previous = paragraph.height;
++  // A paragraph wholly above the viewport moves what is on screen when its height changes:
++  // scroll by the same amount so the text stays put.
++  const bool above = m_paragraphs.top(index) + previous <= m_scrollOffsetY;
++  m_paragraphs.setMeasured(index, height, width);
++  if (above) {
++    m_scrollOffsetY += height - previous;
++  }
++}
++
++std::size_t Input::stopInParagraph(const ParagraphLayout& layout, std::size_t bytePos) {
++  const auto it = std::ranges::lower_bound(layout.bytes, bytePos);
++  return it == layout.bytes.end() ? layout.bytes.size() - 1 : static_cast<std::size_t>(it - layout.bytes.begin());
++}
++
++Input::CaretRect Input::caretRect(std::size_t bytePos) {
++  if (!paragraphsReady()) {
++    return CaretRect{.height = std::max(1.0F, m_fontSize * 1.4F)};
++  }
++  const std::size_t index = m_paragraphs.indexForByte(bytePos);
++  const ParagraphLayout& layout = paragraphLayout(index);
++  const TextCursorStop& stop = layout.stops[stopInParagraph(layout, bytePos)];
++  return CaretRect{.x = stop.x, .y = m_paragraphs.top(index) + stop.y, .height = stop.height};
++}
++
++bool Input::labelSliceCovers(double top, double bottom) const {
++  if (m_labelSliceDirty) {
++    return false;
++  }
++  const bool fromStart = m_sliceStart == 0;
++  const bool toEnd = m_sliceEnd >= m_value.size();
++  return (fromStart || m_paragraphs.top(m_sliceParagraph) + m_sliceTopOffset <= top)
++      && (toEnd || m_paragraphs.top(m_sliceEndParagraph) + m_sliceBottomOffset >= bottom);
++}
++
++void Input::layoutVisibleParagraphs(Renderer& renderer) {
++  m_label->setMaxWidth(documentLayoutWidth());
++  if (m_value.empty() || !paragraphsReady()) {
++    m_sliceParagraph = 0;
++    m_sliceTopOffset = 0.0F;
++    m_multilineLabelX = 0.0F;
++    m_label->measure(renderer);
++    return;
++  }
++  const double viewH = textViewportHeight();
++  if (labelSliceCovers(m_scrollOffsetY, m_scrollOffsetY + viewH)) {
++    return;
++  }
++  // Lay out a viewport above and below the visible rows, so short scrolls reuse the label.
++  // Measuring a paragraph above the viewport scrolls with it, so the window is re-read each step.
++  const double margin = std::max(viewH, static_cast<double>(m_emptyRowHeight));
++  for (std::size_t i = m_paragraphs.indexForY(m_scrollOffsetY - margin); i < m_paragraphs.size(); ++i) {
++    if (m_paragraphs.top(i) >= m_scrollOffsetY + viewH + margin) {
++      break;
++    }
++    (void)paragraphLayout(i);
++  }
++  clampScrollOffsetY();
++
++  const double windowTop = m_scrollOffsetY - margin;
++  const double windowBottom = m_scrollOffsetY + viewH + margin;
++  const std::size_t first = m_paragraphs.indexForY(windowTop);
++  const std::size_t last = m_paragraphs.indexForY(windowBottom);
++  m_sliceParagraph = first;
++  m_sliceTopOffset = 0.0F;
++  m_sliceStart = m_paragraphs[first].start;
++  // A paragraph taller than the window is cut at row starts, keeping its line breaks.
++  if (m_paragraphs.top(first) < windowTop - margin) {
++    const ParagraphLayout& layout = paragraphLayout(first);
++    const double offset = windowTop - m_paragraphs.top(first);
++    for (std::size_t i = 0; i < layout.stops.size(); ++i) {
++      if (layout.stops[i].y + layout.stops[i].height > offset) {
++        m_sliceTopOffset = layout.stops[i].y;
++        break;
++      }
++    }
++    const auto rowStart = std::ranges::find_if(layout.stops, [this](const TextCursorStop& stop) {
++      return sameLineY(stop.y, m_sliceTopOffset);
++    });
++    m_sliceStart = layout.bytes[static_cast<std::size_t>(rowStart - layout.stops.begin())];
++  }
++  m_sliceEndParagraph = last;
++  m_sliceEnd = m_paragraphs[last].end;
++  m_sliceBottomOffset = m_paragraphs[last].height;
++  if (m_paragraphs.top(last) + m_paragraphs[last].height > windowBottom + margin) {
++    const ParagraphLayout& layout = paragraphLayout(last);
++    const double offset = windowBottom - m_paragraphs.top(last);
++    for (std::size_t i = 0; i < layout.stops.size(); ++i) {
++      if (layout.stops[i].y > offset && !sameLineY(layout.stops[i].y, layout.stops[i == 0 ? 0 : i - 1].y)) {
++        m_sliceEnd = layout.bytes[i];
++        m_sliceBottomOffset = layout.stops[i].y;
++        break;
++      }
++    }
++  }
++  if (m_sliceEnd < m_sliceStart) {
++    m_sliceEnd = m_sliceStart;
++  }
++
++  // No colors while composing: the preedit is not part of the text yet.
++  std::string markup = m_highlight && !composing() ? m_highlight(m_value, m_sliceStart, m_sliceEnd) : std::string{};
++  m_label->setUseMarkup(!markup.empty());
++  m_label->setText(markup.empty() ? m_value.substr(m_sliceStart, m_sliceEnd - m_sliceStart) : std::move(markup));
++  m_label->measure(renderer);
++  m_labelSliceDirty = false;
++
++  // The stops are in layout coordinates, but the label draws from its leftmost line: when every line is
++  // right-aligned (RTL paragraphs in an LTR UI) that line starts inside the viewport.
++  m_multilineLabelX = 0.0F;
++  bool flushLeft = !m_wrap;
++  for (std::size_t i = first; i <= last && !flushLeft; ++i) {
++    flushLeft = std::ranges::any_of(paragraphLayout(i).stops, [](const auto& stop) { return stop.x == 0; });
++  }
++  if (!flushLeft) {
++    m_multilineLabelX = renderer
++                            .measureText(
++                                std::string_view(m_value).substr(m_sliceStart, m_sliceEnd - m_sliceStart),
++                                m_fontSize, m_label->font(), m_paragraphMetrics.width
++                            )
++                            .alignOffsetX;
++  }
++}
++
+ void Input::recomputeContentLeadSlack(Renderer& renderer, float width, bool showClearButton) {
+   m_contentLeadSlack = 0.0F;
+   if (m_multiline || (m_textAlign != TextAlign::Center && !Style::rtl() && !valueLaidOutRtl())) {
+@@ -1246,7 +1419,10 @@
+     return;
+   }
+   if (m_multiline) {
+-    m_label->setPosition(m_multilineLabelX - m_scrollOffset, m_cachedLabelY - m_scrollOffsetY);
++    const double top = m_value.empty() || !paragraphsReady()
++        ? 0.0
++        : m_paragraphs.top(m_sliceParagraph) + m_sliceTopOffset;
++    m_label->setPosition(m_multilineLabelX - m_scrollOffset, static_cast<float>(kMultilinePadV + top - m_scrollOffsetY));
+     return;
+   }
+   if (m_value.empty()) {
+@@ -1279,6 +1455,12 @@
+   recomputeContentLeadSlack(renderer, w, showClearButton);
+ 
+   const bool focused = m_inputArea != nullptr && m_inputArea->focused();
++  if (m_multiline && m_paragraphLayouts.size() > kMaxParagraphLayouts) {
++    // Scrolling through a long document: keep only the paragraphs in the label.
++    std::erase_if(m_paragraphLayouts, [this](const auto& entry) {
++      return entry.first < m_sliceParagraph || entry.first > m_sliceEndParagraph;
++    });
++  }
+   if (m_multiline) {
+     // Only follow the caret when it moved or the text reflowed; any other
+     // relayout (e.g. a plugin re-render) keeps the user's wheel position.
+@@ -1290,11 +1472,15 @@
+       clampScrollOffsetY();
+     } else if (m_revealCursorYPending && (focused || hasSelection())) {
+       ensureCursorVisibleY();
++      // Rows laid out on the way can push the caret off screen again.
++      layoutVisibleParagraphs(renderer);
++      ensureCursorVisibleY();
+     } else {
+       clampMultilineScrollX();
+       clampScrollOffsetY();
+     }
+     m_revealCursorYPending = false;
++    layoutVisibleParagraphs(renderer);
+   } else if (focused) {
+     ensureCursorVisible();
+   } else {
+@@ -1302,9 +1488,6 @@
+   }
+ 
+   if (m_multiline) {
+-    m_label->setMaxWidth(documentLayoutWidth());
+-    m_label->measure(renderer);
+-    m_cachedLabelY = kMultilinePadV;
+     if (m_marginColumn > 0) {
+       m_marginX = renderer.measureText(std::string(m_marginColumn, '0'), m_fontSize, m_label->font()).width;
+       m_marginGuide->setStyle({.fill = resolved(ColorRole::OutlineVariant), .fillMode = FillMode::Solid});
+@@ -2041,16 +2224,15 @@
+ }
+ 
+ void Input::updateDisplayText() {
+-  if (m_multiline && m_highlight && !m_value.empty() && !composing()) {
+-    if (m_highlightedText != m_value) {
+-      m_highlightedText = m_value;
+-      m_highlightedMarkup = m_highlight(m_value);
+-    }
+-    if (!m_highlightedMarkup.empty()) {
+-      m_label->setUseMarkup(true);
+-      m_label->setText(m_highlightedMarkup);
+-      return;
++  if (m_multiline) {
++    // layoutVisibleParagraphs() puts the rows on screen into the label.
++    m_labelSliceDirty = true;
++    if (m_value.empty()) {
++      m_label->setUseMarkup(false);
++      m_label->setText(m_placeholder);
+     }
++    markLayoutDirty();
++    return;
+   }
+   m_label->setUseMarkup(false);
+   if (m_value.empty() && !m_placeholder.empty()) {
+@@ -2068,6 +2250,9 @@
+ void Input::requestCaretUpdate() {
+   if (m_multiline) {
+     ensureCursorVisibleY();
++    // The next layout lays out the rows scrolled into view and checks the caret again.
++    m_revealCursorYPending = true;
++    markLayoutDirty();
+   }
+   updateInteractiveGeometry();
+   updateCursorVisibility();
+@@ -2128,13 +2313,10 @@
+   if (m_multiline) {
+     // Vertical scroll is maintained by the callers (ensureCursorVisibleY /
+     // wheel / drag); this only places the nodes for the current offset.
++    // Laying out the caret's paragraph can scroll (see setParagraphHeight), so place the label after it.
++    const CaretRect stop = caretRect(m_cursorPos);
+     syncLabelScrollPosition();
+-
+-    TextCursorStop stop{0.0F, 0.0F, currentLineHeight()};
+-    if (multilineStopsValid()) {
+-      stop = m_stopRect[stopIndexForByte(m_cursorPos)];
+-    }
+-    m_cursor->setPosition(stop.x - m_scrollOffset, stop.y + kMultilinePadV - m_scrollOffsetY);
++    m_cursor->setPosition(stop.x - m_scrollOffset, static_cast<float>(stop.y + kMultilinePadV - m_scrollOffsetY));
+     if (m_marginGuide) {
+       m_marginGuide->setPosition(m_marginX - m_scrollOffset, 0.0F);
+     }
+@@ -2256,27 +2438,7 @@
+   m_scrollOffset = std::clamp(m_scrollOffset, 0.0F, maxOffset);
+ }
+ 
+-bool Input::multilineStopsValid() const noexcept {
+-  return !m_stopRect.empty() && m_stopRect.size() == m_stopByte.size();
+-}
+-
+-std::size_t Input::stopIndexForByte(std::size_t bytePos) const {
+-  if (m_stopByte.empty()) {
+-    return 0;
+-  }
+-  const auto it = std::ranges::lower_bound(m_stopByte, bytePos);
+-  if (it == m_stopByte.end()) {
+-    return m_stopByte.size() - 1;
+-  }
+-  return static_cast<std::size_t>(it - m_stopByte.begin());
+-}
+-
+-float Input::contentTextHeight() const noexcept {
+-  if (m_stopRect.empty()) {
+-    return 0.0F;
+-  }
+-  return m_stopRect.back().y + m_stopRect.back().height;
+-}
++float Input::contentTextHeight() const { return static_cast<float>(m_paragraphs.totalHeight()); }
+ 
+ float Input::textViewportHeight() const noexcept {
+   const float h = height() > 0.0F ? height() : m_controlHeight;
+@@ -2286,19 +2448,15 @@
+ float Input::documentLayoutWidth() const noexcept { return m_wrap ? textViewportWidth() : 0.0F; }
+ 
+ void Input::clampMultilineScrollX() {
+-  const float maxOffset = m_wrap ? 0.0F : std::max(0.0F, m_contentWidth - textViewportWidth() + kCursorWidth);
++  const float maxOffset =
++      m_wrap ? 0.0F : std::max(0.0F, m_paragraphs.contentWidth() - textViewportWidth() + kCursorWidth);
+   m_scrollOffset = std::clamp(m_scrollOffset, 0.0F, maxOffset);
+ }
+ 
+-float Input::currentLineHeight() const noexcept {
+-  if (multilineStopsValid()) {
+-    return std::max(1.0F, m_stopRect[stopIndexForByte(m_cursorPos)].height);
+-  }
+-  return std::max(1.0F, m_fontSize * 1.4F);
+-}
++float Input::currentLineHeight() { return std::max(1.0F, caretRect(m_cursorPos).height); }
+ 
+ void Input::ensureCursorVisibleY() {
+-  if (!multilineStopsValid()) {
++  if (!paragraphsReady()) {
+     m_scrollOffsetY = 0.0F;
+     return;
+   }
+@@ -2307,16 +2465,16 @@
+     m_scrollOffsetY = 0.0F;
+     return;
+   }
+-  const TextCursorStop& stop = m_stopRect[stopIndexForByte(m_cursorPos)];
++  const CaretRect stop = caretRect(m_cursorPos);
+   if (!m_wrap) {
+     const float right = std::max(1.0F, textViewportWidth() - kCursorWidth);
+     m_scrollOffset = std::clamp(m_scrollOffset, std::max(0.0F, stop.x - right), std::max(0.0F, stop.x));
+   }
+   clampMultilineScrollX();
+   if (stop.y < m_scrollOffsetY) {
+-    m_scrollOffsetY = stop.y;
++    m_scrollOffsetY = static_cast<float>(stop.y);
+   } else if (stop.y + stop.height > m_scrollOffsetY + viewH) {
+-    m_scrollOffsetY = stop.y + stop.height - viewH;
++    m_scrollOffsetY = static_cast<float>(stop.y + stop.height - viewH);
+   }
+   clampScrollOffsetY();
+ }
+@@ -2418,7 +2576,7 @@
+ 
+   std::size_t start = 0;
+   std::size_t end = m_value.size();
+-  if (multilineStopsValid()) {
++  if (paragraphsReady()) {
+     start = lineStartForByte(offset);
+     end = lineEndForByte(offset);
+   } else {
+@@ -2448,7 +2606,7 @@
+     if (m_passwordMode || !m_multiline) {
+       unitStart = 0;
+       unitEnd = m_value.size();
+-    } else if (multilineStopsValid()) {
++    } else if (paragraphsReady()) {
+       unitStart = lineStartForByte(offset);
+       unitEnd = lineEndForByte(offset);
+     } else {
+@@ -2679,14 +2837,49 @@
+   return std::min(std::max(m_selectionAnchor, m_cursorPos), m_value.size());
+ }
+ 
+-Input::EditSnapshot Input::currentEditSnapshot() const {
++Input::EditSnapshot Input::editDifference(
++    std::string_view newer, std::string_view older, std::size_t cursorPos, std::size_t selectionAnchor
++) {
++  const auto [prefix, suffix] = textChange(older, newer);
+   return EditSnapshot{
+-      .value = m_value,
+-      .cursorPos = clampToUtf8End(m_value, m_cursorPos),
+-      .selectionAnchor = clampToUtf8End(m_value, m_selectionAnchor),
++      .text = std::string(older.substr(prefix, older.size() - prefix - suffix)),
++      .start = prefix,
++      .length = newer.size() - prefix - suffix,
++      .cursorPos = cursorPos,
++      .selectionAnchor = selectionAnchor,
+   };
+ }
+ 
++std::string Input::applyEditSnapshot(const EditSnapshot& snapshot, std::string_view newer) {
++  if (snapshot.full) {
++    return snapshot.text;
++  }
++  std::string value;
++  value.reserve(newer.size() - snapshot.length + snapshot.text.size());
++  value.append(newer.substr(0, snapshot.start));
++  value.append(snapshot.text);
++  value.append(newer.substr(snapshot.start + snapshot.length));
++  return value;
++}
++
++bool Input::snapshotIsCurrent(const EditSnapshot& snapshot) const {
++  return snapshot.cursorPos == clampToUtf8End(m_value, m_cursorPos)
++      && snapshot.selectionAnchor == clampToUtf8End(m_value, m_selectionAnchor)
++      && (snapshot.full ? snapshot.text == m_value : snapshot.length == 0 && snapshot.text.empty());
++}
++
++void Input::pushHistory(std::vector<EditSnapshot>& stack, EditSnapshot snapshot) {
++  // The entry below gets a newer neighbour, the current value: keep only its difference from it.
++  if (!stack.empty() && stack.back().full) {
++    const EditSnapshot& below = stack.back();
++    stack.back() = editDifference(m_value, below.text, below.cursorPos, below.selectionAnchor);
++  }
++  stack.push_back(std::move(snapshot));
++  if (stack.size() > kUndoStackLimit) {
++    stack.erase(stack.begin());
++  }
++}
++
+ void Input::deleteSelection() {
+   clampEditState();
+ 
+@@ -2733,12 +2926,16 @@
+     return;
+   }
+ 
+-  const EditSnapshot snapshot = currentEditSnapshot();
+-  if (m_undoStack.empty() || !(m_undoStack.back() == snapshot)) {
+-    m_undoStack.push_back(snapshot);
+-    if (m_undoStack.size() > kUndoStackLimit) {
+-      m_undoStack.erase(m_undoStack.begin());
+-    }
++  if (m_undoStack.empty() || !snapshotIsCurrent(m_undoStack.back())) {
++    pushHistory(
++        m_undoStack,
++        EditSnapshot{
++            .text = m_value,
++            .full = true,
++            .cursorPos = clampToUtf8End(m_value, m_cursorPos),
++            .selectionAnchor = clampToUtf8End(m_value, m_selectionAnchor),
++        }
++    );
+   }
+   m_redoStack.clear();
+   m_lastEditCoalesceKind = kind;
+@@ -2758,25 +2955,27 @@
+     return false;
+   }
+ 
+-  const EditSnapshot current = currentEditSnapshot();
+-  const EditSnapshot snapshot = source.back();
++  const EditSnapshot snapshot = std::move(source.back());
+   source.pop_back();
+-  if (target.empty() || !(target.back() == current)) {
+-    target.push_back(current);
+-    if (target.size() > kUndoStackLimit) {
+-      target.erase(target.begin());
+-    }
++  std::string restored = applyEditSnapshot(snapshot, m_value);
++  // The current state goes onto the other stack as its difference from the restored one.
++  EditSnapshot current = editDifference(
++      restored, m_value, clampToUtf8End(m_value, m_cursorPos), clampToUtf8End(m_value, m_selectionAnchor)
++  );
++  if (!target.empty() && snapshotIsCurrent(target.back())) {
++    target.back() = std::move(current);
++  } else {
++    pushHistory(target, std::move(current));
+   }
+   resetUndoCoalescing();
+-  restoreEditSnapshot(snapshot);
++  restoreEditSnapshot(std::move(restored), snapshot.cursorPos, snapshot.selectionAnchor);
+   return true;
+ }
+ 
+-void Input::restoreEditSnapshot(const EditSnapshot& snapshot) {
+-  const std::string previousValue = m_value;
+-  m_value = snapshot.value;
+-  m_cursorPos = std::min(snapshot.cursorPos, m_value.size());
+-  m_selectionAnchor = std::min(snapshot.selectionAnchor, m_value.size());
++void Input::restoreEditSnapshot(std::string value, std::size_t cursorPos, std::size_t selectionAnchor) {
++  std::string previousValue = std::exchange(m_value, std::move(value));
++  m_cursorPos = std::min(cursorPos, m_value.size());
++  m_selectionAnchor = std::min(selectionAnchor, m_value.size());
+   m_preeditStart = 0;
+   m_preeditLen = 0;
+   m_preeditReplaced.reset();
+@@ -2811,37 +3010,36 @@
+   return m_stopByte[best];
+ }
+ 
+-std::size_t Input::pointToByteOffset(float localX, float localY) const {
+-  if (!multilineStopsValid()) {
++std::size_t Input::pointToByteOffset(float localX, float localY) {
++  if (!paragraphsReady()) {
+     return 0;
+   }
++  const std::size_t index = m_paragraphs.indexForY(localY);
++  const ParagraphLayout& layout = paragraphLayout(index);
++  const auto& stops = layout.stops;
++  const double rowY = localY - m_paragraphs.top(index);
+ 
+-  // Find the visual line containing localY (clamped to first/last line).
++  // Find the visual line containing rowY (clamped to the paragraph's first/last line).
+   std::size_t lineFirst = 0;
+   std::size_t lineLast = 0;
+-  bool found = false;
+-  for (std::size_t i = 0; i < m_stopRect.size();) {
++  for (std::size_t i = 0; i < stops.size();) {
+     std::size_t j = i;
+-    while (j + 1 < m_stopRect.size() && sameLineY(m_stopRect[j + 1].y, m_stopRect[i].y)) {
++    while (j + 1 < stops.size() && sameLineY(stops[j + 1].y, stops[i].y)) {
+       ++j;
+     }
+     lineFirst = i;
+     lineLast = j;
+-    const float top = m_stopRect[i].y;
+-    const float bottom = top + m_stopRect[i].height;
+-    if (localY < bottom || j + 1 >= m_stopRect.size()) {
+-      found = localY >= top || i == 0;
++    if (rowY < stops[i].y + stops[i].height) {
+       break;
+     }
+     i = j + 1;
+   }
+-  (void)found;
+ 
+   // Nearest caret boundary by x within the line.
+   std::size_t best = lineFirst;
+   float bestDist = std::numeric_limits<float>::max();
+   for (std::size_t i = lineFirst; i <= lineLast; ++i) {
+-    const float dist = std::abs(m_stopRect[i].x - localX);
++    const float dist = std::abs(stops[i].x - localX);
+     if (dist < bestDist) {
+       bestDist = dist;
+       best = i;
+@@ -2850,92 +3048,103 @@
+ 
+   // Clicking past the end of a soft-wrapped line targets the wrap boundary
+   // (one past the line's last char start) rather than before the last char.
+-  if (best == lineLast && lineLast + 1 < m_stopRect.size() && localX > m_stopRect[lineLast].x) {
+-    const std::size_t byte = m_stopByte[lineLast];
+-    if (byte < m_value.size() && m_value[byte] != '\n' && m_value[byte] != '\r') {
+-      return m_stopByte[lineLast + 1];
+-    }
++  if (best == lineLast && lineLast + 1 < stops.size() && localX > stops[lineLast].x) {
++    return layout.bytes[lineLast + 1];
+   }
+-  return m_stopByte[best];
++  return layout.bytes[best];
+ }
+ 
+-std::size_t Input::lineStartForByte(std::size_t bytePos) const {
+-  if (!multilineStopsValid()) {
++std::size_t Input::lineStartForByte(std::size_t bytePos) {
++  if (!paragraphsReady()) {
+     return 0;
+   }
+-  std::size_t idx = stopIndexForByte(bytePos);
+-  while (idx > 0 && sameLineY(m_stopRect[idx - 1].y, m_stopRect[idx].y)) {
++  const ParagraphLayout& layout = paragraphLayout(m_paragraphs.indexForByte(bytePos));
++  std::size_t idx = stopInParagraph(layout, bytePos);
++  while (idx > 0 && sameLineY(layout.stops[idx - 1].y, layout.stops[idx].y)) {
+     --idx;
+   }
+-  return m_stopByte[idx];
++  return layout.bytes[idx];
+ }
+ 
+-std::size_t Input::lineEndForByte(std::size_t bytePos) const {
+-  if (!multilineStopsValid()) {
++std::size_t Input::lineEndForByte(std::size_t bytePos) {
++  if (!paragraphsReady()) {
+     return m_value.size();
+   }
+-  std::size_t idx = stopIndexForByte(bytePos);
+-  while (idx + 1 < m_stopRect.size() && sameLineY(m_stopRect[idx + 1].y, m_stopRect[idx].y)) {
++  const ParagraphLayout& layout = paragraphLayout(m_paragraphs.indexForByte(bytePos));
++  std::size_t idx = stopInParagraph(layout, bytePos);
++  while (idx + 1 < layout.stops.size() && sameLineY(layout.stops[idx + 1].y, layout.stops[idx].y)) {
+     ++idx;
+   }
+-  const std::size_t byte = m_stopByte[idx];
+-  if (byte >= m_value.size() || m_value[byte] == '\n' || m_value[byte] == '\r') {
+-    // End-of-text stop, or the caret slot just before the newline: already the
+-    // visual end of this line.
+-    return byte;
+-  }
+-  // Soft-wrapped line: the end position is the wrap boundary one char further
+-  // (the caret renders at the next line's start, no cursor affinity).
+-  return idx + 1 < m_stopByte.size() ? m_stopByte[idx + 1] : byte;
++  // The paragraph's end is already the visual end of its last line. A soft-wrapped line ends at the
++  // wrap boundary one char further (the caret renders at the next line's start, no cursor affinity).
++  return idx + 1 < layout.bytes.size() ? layout.bytes[idx + 1] : layout.bytes[idx];
+ }
+ 
+ std::size_t Input::byteForVerticalMove(std::size_t from, int lineDelta) {
+-  if (!multilineStopsValid() || lineDelta == 0) {
++  if (!paragraphsReady() || lineDelta == 0) {
+     return from;
+   }
+-  const std::size_t fromIdx = stopIndexForByte(from);
++  // Distinct line tops of one paragraph, in stop order.
++  const auto rowsOf = [](const ParagraphLayout& layout) {
++    std::vector<float> rows;
++    for (const auto& stop : layout.stops) {
++      if (rows.empty() || !sameLineY(rows.back(), stop.y)) {
++        rows.push_back(stop.y);
++      }
++    }
++    return rows;
++  };
++  std::size_t index = m_paragraphs.indexForByte(from);
++  const ParagraphLayout* layout = &paragraphLayout(index);
++  const TextCursorStop& fromStop = layout->stops[stopInParagraph(*layout, from)];
+   if (m_goalCaretX < 0.0F) {
+-    m_goalCaretX = m_stopRect[fromIdx].x;
++    m_goalCaretX = fromStop.x;
+   }
++  std::vector<float> rows = rowsOf(*layout);
++  std::size_t row = static_cast<std::size_t>(
++      std::ranges::find_if(rows, [&fromStop](float y) { return sameLineY(y, fromStop.y); }) - rows.begin()
++  );
+ 
+-  // Distinct line tops, in stop order, plus the index of the current line.
+-  std::vector<float> lineYs;
+-  std::size_t currentLine = 0;
+-  for (std::size_t i = 0; i < m_stopRect.size(); ++i) {
+-    if (lineYs.empty() || !sameLineY(lineYs.back(), m_stopRect[i].y)) {
+-      lineYs.push_back(m_stopRect[i].y);
+-    }
+-    if (i == fromIdx) {
+-      currentLine = lineYs.size() - 1;
++  for (; lineDelta > 0; --lineDelta) {
++    if (row + 1 < rows.size()) {
++      ++row;
++    } else if (index + 1 < m_paragraphs.size()) {
++      layout = &paragraphLayout(++index);
++      rows = rowsOf(*layout);
++      row = 0;
++    } else {
++      return m_value.size();
+     }
+   }
+-
+-  const std::ptrdiff_t target = static_cast<std::ptrdiff_t>(currentLine) + lineDelta;
+-  if (target < 0) {
+-    return 0;
+-  }
+-  if (target >= static_cast<std::ptrdiff_t>(lineYs.size())) {
+-    return m_value.size();
++  for (; lineDelta < 0; ++lineDelta) {
++    if (row > 0) {
++      --row;
++    } else if (index > 0) {
++      layout = &paragraphLayout(--index);
++      rows = rowsOf(*layout);
++      row = rows.size() - 1;
++    } else {
++      return 0;
++    }
+   }
+ 
+-  const float targetY = lineYs[static_cast<std::size_t>(target)];
+-  std::size_t best = fromIdx;
++  std::size_t best = 0;
+   float bestDist = std::numeric_limits<float>::max();
+-  for (std::size_t i = 0; i < m_stopRect.size(); ++i) {
+-    if (!sameLineY(m_stopRect[i].y, targetY)) {
++  for (std::size_t i = 0; i < layout->stops.size(); ++i) {
++    if (!sameLineY(layout->stops[i].y, rows[row])) {
+       continue;
+     }
+-    const float dist = std::abs(m_stopRect[i].x - m_goalCaretX);
++    const float dist = std::abs(layout->stops[i].x - m_goalCaretX);
+     if (dist < bestDist) {
+       bestDist = dist;
+       best = i;
+     }
+   }
+-  return m_stopByte[best];
++  return layout->bytes[best];
+ }
+ 
+ void Input::updateMultilineSelection() {
+-  if (!hasSelection() || !multilineStopsValid()) {
++  if (!hasSelection() || !paragraphsReady()) {
+     syncSelectionLineRects(0);
+     return;
+   }
+@@ -2943,27 +3152,47 @@
+   struct LineSpan {
+     float x0 = 0.0F;
+     float x1 = 0.0F;
+-    float y = 0.0F;
++    double y = 0.0;
+     float h = 0.0F;
+   };
+   std::vector<LineSpan> lines;
+-  const std::size_t i0 = stopIndexForByte(selectionStart());
+-  const std::size_t i1 = std::min(stopIndexForByte(selectionEnd()), m_stopRect.size() - 1);
+-  const float stub = m_fontSize * kSelectionLineBreakStubEm;
+-  for (std::size_t i = i0; i < i1; ++i) {
+-    const TextCursorStop& a = m_stopRect[i];
+-    const TextCursorStop& b = m_stopRect[i + 1];
+-    // A char whose next boundary sits on another line ends its line; highlight
+-    // it with a short stub (its true advance is not in the stop data).
+-    const float boundaryX = sameLineY(a.y, b.y) ? b.x : a.x + stub;
+-    const float spanStart = std::min(a.x, boundaryX);
+-    const float spanEnd = std::max(a.x, boundaryX);
+-    if (!lines.empty() && sameLineY(lines.back().y, a.y)) {
+-      lines.back().x0 = std::min(lines.back().x0, spanStart);
+-      lines.back().x1 = std::max(lines.back().x1, spanEnd);
+-      lines.back().h = std::max(lines.back().h, a.height);
++  const auto addSpan = [&lines](float x0, float x1, double y, float h) {
++    if (!lines.empty() && sameLineY(lines.back().y, y)) {
++      lines.back().x0 = std::min(lines.back().x0, x0);
++      lines.back().x1 = std::max(lines.back().x1, x1);
++      lines.back().h = std::max(lines.back().h, h);
+     } else {
+-      lines.push_back(LineSpan{spanStart, spanEnd, a.y, a.height});
++      lines.push_back(LineSpan{x0, x1, y, h});
++    }
++  };
++  const std::size_t selStart = selectionStart();
++  const std::size_t selEnd = selectionEnd();
++  const float stub = m_fontSize * kSelectionLineBreakStubEm;
++  // Only the paragraphs on screen get highlight rects.
++  const double viewBottom = m_scrollOffsetY + textViewportHeight() + kMultilinePadV;
++  const std::size_t lastIndex = m_paragraphs.indexForByte(selEnd);
++  for (std::size_t index = std::max(m_paragraphs.indexForByte(selStart), m_paragraphs.indexForY(m_scrollOffsetY));
++       index <= lastIndex; ++index) {
++    const double top = m_paragraphs.top(index);
++    if (top > viewBottom) {
++      break;
++    }
++    const ParagraphLayout& layout = paragraphLayout(index);
++    const auto& paragraph = m_paragraphs[index];
++    const std::size_t i0 = stopInParagraph(layout, std::max(selStart, paragraph.start));
++    const std::size_t i1 = stopInParagraph(layout, std::min(selEnd, paragraph.end));
++    for (std::size_t i = i0; i < i1; ++i) {
++      const TextCursorStop& a = layout.stops[i];
++      const TextCursorStop& b = layout.stops[i + 1];
++      // A char whose next boundary sits on another line ends its line; highlight
++      // it with a short stub (its true advance is not in the stop data).
++      const float boundaryX = sameLineY(a.y, b.y) ? b.x : a.x + stub;
++      addSpan(std::min(a.x, boundaryX), std::max(a.x, boundaryX), top + a.y, a.height);
++    }
++    // A selected line break gets the same stub after the paragraph's last character.
++    if (selEnd > paragraph.end && index + 1 < m_paragraphs.size()) {
++      const TextCursorStop& a = layout.stops.back();
++      addSpan(a.x, a.x + stub, top + a.y, a.height);
+     }
+   }
+ 
+@@ -2971,7 +3200,7 @@
+   for (std::size_t i = 0; i < lines.size(); ++i) {
+     const LineSpan& span = lines[i];
+     RectNode* rect = m_selectionLineRects[i];
+-    rect->setPosition(span.x0 - m_scrollOffset, span.y + kMultilinePadV - m_scrollOffsetY);
++    rect->setPosition(span.x0 - m_scrollOffset, static_cast<float>(span.y + kMultilinePadV - m_scrollOffsetY));
+     rect->setFrameSize(std::max(1.0F, span.x1 - span.x0), std::max(1.0F, span.h));
+     rect->setVisible(true);
+   }
+diff -ruN a/lib/ui/controls/input.h b/lib/ui/controls/input.h
+--- a/lib/ui/controls/input.h	2026-12-20 08:15:47.837951001 -0300
++++ b/lib/ui/controls/input.h	2026-12-20 08:15:47.852731596 -0300
+@@ -3,6 +3,7 @@
+ #include "core/timer_manager.h"
+ #include "render/core/renderer.h"
+ #include "render/scene/node.h"
++#include "ui/controls/paragraph_index.h"
+ #include "ui/palette.h"
+ #include "ui/signal.h"
+ #include "ui/style.h"
+@@ -16,6 +17,7 @@
+ #include <optional>
+ #include <string>
+ #include <string_view>
++#include <unordered_map>
+ #include <vector>
+ 
+ class TextClipboard;
+@@ -41,7 +43,9 @@
+   void setTabWidth(int columns);
+   void setWrap(bool wrap);
+   void setMarginColumn(int column);
+-  void setHighlight(std::function<std::string(std::string_view)> highlight);
++  // Multiline: Pango markup for the text from `from` to `to`, out of the whole value, asked for
++  // only the rows drawn. Empty markup draws plain text.
++  void setHighlight(std::function<std::string(std::string_view value, std::size_t from, std::size_t to)> highlight);
+   void refreshHighlight();
+   // Geometry for gutters, scrollbars and line highlights, in this input's coordinates
+   // (multiline only). documentHeight and viewportHeight cover the text area; rowAt gives the
+@@ -133,12 +137,17 @@
+     Discrete = 2,
+   };
+ 
++  // One state in the edit history. The newest undo entry holds its whole value (`full`) until the
++  // next one is recorded; every other entry holds only how it differs from its newer neighbour (the
++  // entry above it, or the current value for the top one): `text` replaces `length` bytes at
++  // `start` of that neighbour. A long history of a large text stays small.
+   struct EditSnapshot {
+-    std::string value;
++    std::string text;
++    std::size_t start = 0;
++    std::size_t length = 0;
++    bool full = false;
+     std::size_t cursorPos = 0;
+     std::size_t selectionAnchor = 0;
+-
+-    bool operator==(const EditSnapshot&) const = default;
+   };
+ 
+   struct PreeditReplacedSelection {
+@@ -184,7 +193,12 @@
+   std::size_t selectionEnd() const noexcept;
+   bool isReadOnlyVisual() const noexcept;
+   bool passwordMasked() const noexcept { return m_passwordMode && !m_passwordRevealed; }
+-  EditSnapshot currentEditSnapshot() const;
++  static EditSnapshot editDifference(
++      std::string_view newer, std::string_view older, std::size_t cursorPos, std::size_t selectionAnchor
++  );
++  static std::string applyEditSnapshot(const EditSnapshot& snapshot, std::string_view newer);
++  bool snapshotIsCurrent(const EditSnapshot& snapshot) const;
++  void pushHistory(std::vector<EditSnapshot>& stack, EditSnapshot snapshot);
+   void deleteSelection();
+   void clearEditHistory();
+   void resetUndoCoalescing();
+@@ -193,7 +207,7 @@
+   bool undoEdit();
+   bool redoEdit();
+   bool restoreFromHistory(std::vector<EditSnapshot>& source, std::vector<EditSnapshot>& target);
+-  void restoreEditSnapshot(const EditSnapshot& snapshot);
++  void restoreEditSnapshot(std::string value, std::size_t cursorPos, std::size_t selectionAnchor);
+   std::size_t xToByteOffset(float localX) const;
+   float stopXForByte(std::size_t bytePos) const;
+   std::size_t visuallyAdjacentByte(std::size_t bytePos, bool left, bool wordStart) const;
+@@ -203,19 +217,43 @@
+   void syncPasswordGlyphNodes(std::size_t count);
+   void animatePasswordGlyphIn(GlyphNode& glyph);
+ 
+-  // Multiline mode: geometry comes from the wrapped cursor-stop rects
+-  // (m_stopRect, parallel to m_stopByte) instead of the 1-D x array.
+-  bool multilineStopsValid() const noexcept;
+-  std::size_t stopIndexForByte(std::size_t bytePos) const;
+-  std::size_t pointToByteOffset(float localX, float localY) const;
+-  std::size_t lineStartForByte(std::size_t bytePos) const;
+-  std::size_t lineEndForByte(std::size_t bytePos) const;
++  // Multiline mode lays out each paragraph (hard line) on its own, only when it comes near the
++  // viewport or the caret, and draws only the rows around the viewport. Caret rects of a laid-out
++  // paragraph are relative to its top; ParagraphIndex gives the tops.
++  struct ParagraphLayout {
++    std::vector<std::size_t> bytes;    // caret offsets in the text, from the paragraph start to its end
++    std::vector<TextCursorStop> stops; // parallel to bytes
++  };
++  struct CaretRect {
++    float x = 0.0F;
++    double y = 0.0;
++    float height = 0.0F;
++  };
++  struct ParagraphMetrics {
++    float width = -1.0F;
++    float fontSize = 0.0F;
++    TextFont font;
++
++    bool operator==(const ParagraphMetrics&) const = default;
++  };
++  // Brings the paragraph index up to date with the value; false before the first layout.
++  bool paragraphsReady();
++  void syncParagraphs(Renderer& renderer);
++  const ParagraphLayout& paragraphLayout(std::size_t index);
++  void setParagraphHeight(std::size_t index, float height, float width);
++  static std::size_t stopInParagraph(const ParagraphLayout& layout, std::size_t bytePos);
++  CaretRect caretRect(std::size_t bytePos);
++  void layoutVisibleParagraphs(Renderer& renderer);
++  bool labelSliceCovers(double top, double bottom) const;
++  std::size_t pointToByteOffset(float localX, float localY);
++  std::size_t lineStartForByte(std::size_t bytePos);
++  std::size_t lineEndForByte(std::size_t bytePos);
+   std::size_t byteForVerticalMove(std::size_t from, int lineDelta);
+-  float contentTextHeight() const noexcept;
++  float contentTextHeight() const;
+   float textViewportHeight() const noexcept;
+   float documentLayoutWidth() const noexcept;
+   void clampMultilineScrollX();
+-  float currentLineHeight() const noexcept;
++  float currentLineHeight();
+   void ensureCursorVisibleY();
+   void clampScrollOffsetY();
+   void updateMultilineSelection();
+@@ -263,7 +301,6 @@
+ 
+   std::vector<float> m_stopX;
+   std::vector<std::size_t> m_stopByte;
+-  std::vector<TextCursorStop> m_stopRect;
+   // Single-line text only: false when bidi reordering puts some cursor stops out of byte order (any
+   // right-to-left run). Multiline and masked text keep it true.
+   bool m_stopsInLogicalOrder = true;
+@@ -278,11 +315,24 @@
+   float m_labelSliceOriginX = 0.0F;
+   // Multiline: x of the wrapped label, so its lines land on the cursor stops.
+   float m_multilineLabelX = 0.0F;
++  ParagraphIndex m_paragraphs;
++  ParagraphMetrics m_paragraphMetrics;
++  std::unordered_map<std::size_t, ParagraphLayout> m_paragraphLayouts;
++  float m_emptyRowHeight = 1.0F;
++  // The label holds the text from m_sliceStart to m_sliceEnd: whole paragraphs, or rows of one
++  // taller than the screen. Its top and bottom are kept as paragraph plus offset, since tops move
++  // as paragraphs get measured.
++  bool m_labelSliceDirty = true;
++  std::size_t m_sliceStart = 0;
++  std::size_t m_sliceEnd = 0;
++  std::size_t m_sliceParagraph = 0;
++  float m_sliceTopOffset = 0.0F;
++  std::size_t m_sliceEndParagraph = 0;
++  float m_sliceBottomOffset = 0.0F;
+   std::vector<GlyphNode*> m_passwordGlyphs;
+   std::vector<RectNode*> m_selectionLineRects;
+   float m_scrollOffset = 0.0F;
+   float m_scrollOffsetY = 0.0F;
+-  float m_contentWidth = 0.0F;
+   float m_marginX = 0.0F;
+   int m_marginColumn = 0;
+   bool m_wrap = true;
+@@ -296,10 +346,8 @@
+   Timer m_cursorBlinkTimer;
+ 
+   std::function<void(const std::string&)> m_onChange;
+-  std::function<std::string(std::string_view)> m_highlight;
++  std::function<std::string(std::string_view, std::size_t, std::size_t)> m_highlight;
+   std::function<void()> m_onViewChanged;
+-  std::string m_highlightedText;
+-  std::string m_highlightedMarkup;
+   std::function<void(bool)> m_onCompositionChange;
+   bool m_reportedComposing = false;
+   std::function<void(const std::string&)> m_onSubmit;
+diff -ruN a/lib/ui/controls/paragraph_index.cpp b/lib/ui/controls/paragraph_index.cpp
+--- a/lib/ui/controls/paragraph_index.cpp	1969-12-31 21:00:00.000000000 -0300
++++ b/lib/ui/controls/paragraph_index.cpp	2026-12-20 08:15:47.853431622 -0300
+@@ -0,0 +1,174 @@
++#include "ui/controls/paragraph_index.h"
++
++#include <algorithm>
++#include <cmath>
++
++TextChange textChange(std::string_view before, std::string_view after) {
++  const std::size_t common = std::min(before.size(), after.size());
++  const auto prefix =
++      static_cast<std::size_t>(std::mismatch(before.begin(), before.begin() + common, after.begin()).first - before.begin());
++  const auto suffix = static_cast<std::size_t>(
++      std::mismatch(before.rbegin(), before.rbegin() + (common - prefix), after.rbegin()).first - before.rbegin()
++  );
++  return {prefix, suffix};
++}
++
++void ParagraphIndex::setText(std::string_view text) {
++  if (m_paragraphs.empty()) {
++    m_text.assign(text);
++    split(0, m_text.size(), true, m_paragraphs);
++    rebuildTree();
++    return;
++  }
++  if (text == m_text) {
++    return;
++  }
++  const auto [prefix, suffix] = textChange(m_text, text);
++
++  // Split again from the paragraph before the change to the one after it: their breaks lie in
++  // unchanged bytes, so they stay paragraph boundaries in the new text.
++  std::size_t first = indexForByte(prefix);
++  first = first > 0 ? first - 1 : 0;
++  const std::size_t last = std::min(indexForByte(m_text.size() - suffix) + 1, m_paragraphs.size() - 1);
++  const std::size_t regionStart = m_paragraphs[first].start;
++  const std::size_t oldRegionEnd = next(last);
++  const std::size_t newRegionEnd = oldRegionEnd + text.size() - m_text.size();
++  const std::ptrdiff_t delta = static_cast<std::ptrdiff_t>(text.size()) - static_cast<std::ptrdiff_t>(m_text.size());
++  m_text.assign(text);
++
++  std::vector<Paragraph> fresh;
++  split(regionStart, newRegionEnd, last + 1 == m_paragraphs.size(), fresh);
++  for (std::size_t i = last + 1; i < m_paragraphs.size(); ++i) {
++    m_paragraphs[i].start = static_cast<std::size_t>(static_cast<std::ptrdiff_t>(m_paragraphs[i].start) + delta);
++    m_paragraphs[i].end = static_cast<std::size_t>(static_cast<std::ptrdiff_t>(m_paragraphs[i].end) + delta);
++  }
++  const auto firstIt = m_paragraphs.begin() + static_cast<std::ptrdiff_t>(first);
++  m_paragraphs.erase(firstIt, m_paragraphs.begin() + static_cast<std::ptrdiff_t>(last + 1));
++  m_paragraphs.insert(m_paragraphs.begin() + static_cast<std::ptrdiff_t>(first), fresh.begin(), fresh.end());
++  rebuildTree();
++}
++
++void ParagraphIndex::setEstimate(float rowHeight, float charsPerRow) {
++  rowHeight = std::max(1.0F, rowHeight);
++  charsPerRow = std::max(0.0F, charsPerRow);
++  if (rowHeight == m_rowHeight && charsPerRow == m_charsPerRow) {
++    return;
++  }
++  m_rowHeight = rowHeight;
++  m_charsPerRow = charsPerRow;
++  for (auto& paragraph : m_paragraphs) {
++    if (!paragraph.measured) {
++      paragraph.height = estimate(paragraph);
++    }
++  }
++  rebuildTree();
++}
++
++void ParagraphIndex::invalidate() {
++  for (auto& paragraph : m_paragraphs) {
++    paragraph.measured = false;
++    paragraph.width = 0.0F;
++    paragraph.height = estimate(paragraph);
++  }
++  rebuildTree();
++}
++
++void ParagraphIndex::setMeasured(std::size_t index, float height, float width) {
++  Paragraph& paragraph = m_paragraphs[index];
++  const float previous = paragraph.height;
++  paragraph.height = height;
++  paragraph.width = width;
++  paragraph.measured = true;
++  if (height != previous) {
++    addToTree(index, static_cast<double>(height) - previous);
++  }
++}
++
++std::size_t ParagraphIndex::next(std::size_t index) const {
++  return index + 1 < m_paragraphs.size() ? m_paragraphs[index + 1].start : m_text.size();
++}
++
++std::size_t ParagraphIndex::indexForByte(std::size_t byte) const {
++  const auto it = std::ranges::upper_bound(m_paragraphs, byte, {}, &Paragraph::start);
++  return it == m_paragraphs.begin() ? 0 : static_cast<std::size_t>(it - m_paragraphs.begin()) - 1;
++}
++
++std::size_t ParagraphIndex::indexForY(double y) const {
++  const std::size_t n = m_paragraphs.size();
++  if (n == 0 || y <= 0.0) {
++    return 0;
++  }
++  std::size_t pos = 0;
++  std::size_t step = 1;
++  while (step * 2 <= n) {
++    step *= 2;
++  }
++  for (; step > 0; step /= 2) {
++    if (pos + step <= n && m_tree[pos + step] <= y) {
++      pos += step;
++      y -= m_tree[pos];
++    }
++  }
++  return std::min(pos, n - 1);
++}
++
++double ParagraphIndex::top(std::size_t index) const {
++  double sum = 0.0;
++  for (std::size_t i = std::min(index, m_paragraphs.size()); i > 0; i &= i - 1) {
++    sum += m_tree[i];
++  }
++  return sum;
++}
++
++double ParagraphIndex::totalHeight() const { return top(m_paragraphs.size()); }
++
++float ParagraphIndex::contentWidth() const {
++  float widest = 0.0F;
++  for (const auto& paragraph : m_paragraphs) {
++    widest = std::max(widest, paragraph.width);
++  }
++  return widest;
++}
++
++float ParagraphIndex::estimate(const Paragraph& paragraph) const {
++  if (m_charsPerRow <= 0.0F || paragraph.end == paragraph.start) {
++    return m_rowHeight;
++  }
++  const float rows = std::ceil(static_cast<float>(paragraph.end - paragraph.start) / m_charsPerRow);
++  return m_rowHeight * std::max(1.0F, rows);
++}
++
++void ParagraphIndex::split(std::size_t from, std::size_t to, bool toEnd, std::vector<Paragraph>& out) const {
++  const std::string_view text = m_text;
++  std::size_t start = from;
++  for (std::size_t at = text.find_first_of("\r\n", from); at < to; at = text.find_first_of("\r\n", start)) {
++    Paragraph paragraph{.start = start, .end = at};
++    paragraph.height = estimate(paragraph);
++    out.push_back(paragraph);
++    start = at + (text[at] == '\r' && at + 1 < text.size() && text[at + 1] == '\n' ? 2 : 1);
++  }
++  // A region that ends before the last paragraph ends on a break; only the text's end closes a paragraph.
++  if (toEnd) {
++    Paragraph paragraph{.start = start, .end = to};
++    paragraph.height = estimate(paragraph);
++    out.push_back(paragraph);
++  }
++}
++
++void ParagraphIndex::rebuildTree() {
++  const std::size_t n = m_paragraphs.size();
++  m_tree.assign(n + 1, 0.0);
++  for (std::size_t i = 1; i <= n; ++i) {
++    m_tree[i] += m_paragraphs[i - 1].height;
++    const std::size_t parent = i + (i & (~i + 1));
++    if (parent <= n) {
++      m_tree[parent] += m_tree[i];
++    }
++  }
++}
++
++void ParagraphIndex::addToTree(std::size_t index, double delta) {
++  for (std::size_t i = index + 1; i < m_tree.size(); i += i & (~i + 1)) {
++    m_tree[i] += delta;
++  }
++}
+diff -ruN a/lib/ui/controls/paragraph_index.h b/lib/ui/controls/paragraph_index.h
+--- a/lib/ui/controls/paragraph_index.h	1969-12-31 21:00:00.000000000 -0300
++++ b/lib/ui/controls/paragraph_index.h	2026-12-20 08:15:47.853227009 -0300
+@@ -0,0 +1,64 @@
++#pragma once
++
++#include <cstddef>
++#include <string>
++#include <string_view>
++#include <vector>
++
++// The bytes two texts share at their start and at their end, not overlapping.
++struct TextChange {
++  std::size_t prefix = 0;
++  std::size_t suffix = 0;
++};
++TextChange textChange(std::string_view before, std::string_view after);
++
++// The paragraphs (hard lines) of a multi-line text with their laid-out heights, so an editor can lay
++// out and draw only what is on screen. A paragraph's height is an estimate until it is measured;
++// edits keep the heights of the paragraphs they leave untouched. Running tops come from a Fenwick
++// tree, so looking up a paragraph by byte or by y stays logarithmic in very long documents.
++class ParagraphIndex {
++public:
++  struct Paragraph {
++    std::size_t start = 0; // first byte
++    std::size_t end = 0;   // end of its text, before the line break
++    float height = 0.0F;
++    float width = 0.0F; // widest caret x, once measured
++    bool measured = false;
++  };
++
++  // Splits at LF, CR LF and lone CR, where Pango starts a new paragraph too. Only the paragraphs
++  // around the changed bytes are split again; the rest keep their measurements.
++  void setText(std::string_view text);
++  // Height guess for paragraphs not measured yet: rowHeight per row, with a row holding
++  // charsPerRow bytes (zero when lines do not wrap).
++  void setEstimate(float rowHeight, float charsPerRow);
++  // Forgets every measurement, for a new wrap width or font.
++  void invalidate();
++  void setMeasured(std::size_t index, float height, float width);
++
++  const std::string& text() const noexcept { return m_text; }
++  std::size_t size() const noexcept { return m_paragraphs.size(); }
++  const Paragraph& operator[](std::size_t index) const { return m_paragraphs[index]; }
++  // Start of the paragraph after `index`, or the text size after the last one.
++  std::size_t next(std::size_t index) const;
++  // The paragraph holding `byte`; a line break belongs to the paragraph it ends.
++  std::size_t indexForByte(std::size_t byte) const;
++  // The paragraph at document height y, clamped to the first and last.
++  std::size_t indexForY(double y) const;
++  double top(std::size_t index) const;
++  double totalHeight() const;
++  // Widest measured paragraph.
++  float contentWidth() const;
++
++private:
++  float estimate(const Paragraph& paragraph) const;
++  void split(std::size_t from, std::size_t to, bool toEnd, std::vector<Paragraph>& out) const;
++  void rebuildTree();
++  void addToTree(std::size_t index, double delta);
++
++  std::string m_text;
++  std::vector<Paragraph> m_paragraphs;
++  std::vector<double> m_tree; // Fenwick tree of heights, 1-based
++  float m_rowHeight = 1.0F;
++  float m_charsPerRow = 0.0F;
++};

@@ -19,38 +19,6 @@ Regex regex(const char* pattern, GRegexCompileFlags flags) {
   return Regex(g_regex_new(pattern, flags, GRegexMatchFlags{}, nullptr), g_regex_unref);
 }
 
-void appendEscaped(std::string& markup, std::string_view text) {
-  if (!text.empty()) {
-    const std::unique_ptr<char, decltype(&g_free)> escaped(g_markup_escape_text(text.data(), text.size()), g_free);
-    markup += escaped.get();
-  }
-}
-
-const Regex& grammar(Language language) {
-  // Captures map to comment, string/code, keyword/heading, number/value and link/section colors.
-  constexpr auto flags = static_cast<GRegexCompileFlags>(G_REGEX_MULTILINE | G_REGEX_OPTIMIZE);
-  static const auto markdown = regex(
-      R"((<!--[\s\S]*?(?:-->|\z))|(^[ \t]*`{3,}[^\r\n]*(?:\r\n|\r|\n)[\s\S]*?(?:^[ \t]*`{3,}[^\r\n]*|\z)|`+[^`\r\n]+`+)|(^[ \t]{0,3}#{1,6}[ \t]+[^\r\n]+)|(\*\*[^*\r\n]+\*\*|__[^_\r\n]+__|^[ \t]*>[^\r\n]*)|(!?\[[^\]\r\n]+\]\([^\)\r\n]+\)))", flags);
-  static const auto config = regex(
-      R"((^[ \t]*[;#][^\r\n]*|#[^\r\n]*)|("(?:\\.|[^"\\\r\n])*"|'[^'\r\n]*')|(^[ \t]*[\w.-]+(?=[ \t]*[:=]))|(\b(?:true|false|yes|no|null|[+-]?\d+(?:\.\d+)?)\b)|(^[ \t]*\[[^\r\n]+\]))", flags);
-  static const auto json = regex(
-      R"((//[^\r\n]*)|("(?:\\.|[^"\\\r\n])*"(?![ \t]*:))|("(?:\\.|[^"\\\r\n])*"(?=[ \t]*:))|(\b(?:true|false|null|\d+(?:\.\d+)?(?:[eE][+-]?\d+)?)\b))", flags);
-  static const auto shell = regex(
-      R"((#[^\r\n]*)|("(?:\\.|[^"\\\r\n])*"|'[^'\r\n]*')|(\b(?:if|then|elif|else|fi|for|in|do|done|case|esac|function|while|return|export|set|switch|end)\b)|(\b\d+\b)|(\$\{[^}\r\n]*\}|\$[a-zA-Z_][a-zA-Z_0-9]*))", flags);
-  static const auto python = regex(
-      R"((#[^\r\n]*)|("""[\s\S]*?(?:"""|\z)|'''[\s\S]*?(?:'''|\z)|"(?:\\.|[^"\\\r\n])*"|'(?:\\.|[^'\\\r\n])*')|(\b(?:def|class|import|from|as|if|elif|else|for|in|while|return|yield|with|async|await|try|except|finally|match|case|lambda|pass|raise|assert|break|continue)\b)|(\b(?:True|False|None|\d+(?:\.\d+)?)\b)|(@[\w.]+))", flags);
-  static const auto cpp = regex(
-      R"((//[^\r\n]*|/\*[\s\S]*?(?:\*/|\z))|("(?:\\.|[^"\\\r\n])*"|'(?:\\.|[^'\\\r\n])*')|(\b(?:int|char|void|unsigned|float|double|bool|class|struct|enum|namespace|using|template|typename|auto|const|constexpr|static|return|if|else|for|while|switch|case|new|delete|nullptr|public|private|protected|override|virtual)\b)|(\b(?:true|false|0[xX][\da-fA-F]+|\d+(?:\.\d+)?)\b)|(^[ \t]*#[^\r\n]*))", flags);
-  switch (language) {
-  case Language::Markdown: return markdown;
-  case Language::Configuration: return config;
-  case Language::Json: return json;
-  case Language::Shell: return shell;
-  case Language::Python: return python;
-  default: return cpp;
-  }
-}
-
 } // namespace
 
 std::string paletteHex(ColorRole role) {
@@ -109,43 +77,9 @@ std::string_view languageName(Language language) {
   return languageNames.at(static_cast<std::size_t>(language));
 }
 
-std::string syntaxMarkup(Language language, std::string_view text) {
-  if (language == Language::Plain || language == Language::Auto
-      || std::ranges::any_of(text, [](unsigned char c) {
-           return c < 0x20 && c != '\n' && c != '\r' && c != '\t';
-         })) {
-    return {};
-  }
-  const auto& pattern = grammar(language);
-  GMatchInfo* match = nullptr;
-  if (!pattern || !g_regex_match_full(pattern.get(), text.data(), text.size(), 0, GRegexMatchFlags{}, &match, nullptr)) {
-    if (match) g_match_info_free(match);
-    return {};
-  }
-  const std::unique_ptr<GMatchInfo, decltype(&g_match_info_free)> info(match, g_match_info_free);
-  const std::array colors{
-      paletteHex(ColorRole::OnSurfaceVariant), paletteHex(ColorRole::Tertiary),
-      paletteHex(ColorRole::Primary), paletteHex(ColorRole::Secondary), paletteHex(ColorRole::Primary)};
-  std::string markup;
-  markup.reserve(text.size() + 128);
-  std::size_t previous = 0;
-  do {
-    int start = 0, end = 0;
-    g_match_info_fetch_pos(match, 0, &start, &end);
-    appendEscaped(markup, text.substr(previous, start - previous));
-    for (std::size_t group = 1; group <= colors.size(); ++group) {
-      int groupStart = -1;
-      if (g_match_info_fetch_pos(match, group, &groupStart, nullptr) && groupStart >= 0) {
-        markup += "<span foreground=\"" + colors[group - 1] + "\">";
-        appendEscaped(markup, text.substr(start, end - start));
-        markup += "</span>";
-        break;
-      }
-    }
-    previous = end;
-  } while (g_match_info_next(match, nullptr));
-  appendEscaped(markup, text.substr(previous));
-  return markup;
+SyntaxColors::Palette syntaxPalette() {
+  return {paletteHex(ColorRole::OnSurfaceVariant), paletteHex(ColorRole::Tertiary), paletteHex(ColorRole::Primary),
+          paletteHex(ColorRole::Secondary), paletteHex(ColorRole::Primary)};
 }
 
 std::vector<Match> findMatches(std::string_view text, std::string_view phrase, bool matchCase) {
@@ -154,7 +88,8 @@ std::vector<Match> findMatches(std::string_view text, std::string_view phrase, b
     return matches;
   }
   const std::unique_ptr<char, decltype(&g_free)> escaped(g_regex_escape_string(phrase.data(), phrase.size()), g_free);
-  const auto pattern = regex(escaped.get(), matchCase ? GRegexCompileFlags{} : G_REGEX_CASELESS);
+  // Optimized (JIT) patterns step from match to match quickly; a plain one slows down with thousands of matches.
+  const auto pattern = regex(escaped.get(), matchCase ? G_REGEX_OPTIMIZE : static_cast<GRegexCompileFlags>(G_REGEX_OPTIMIZE | G_REGEX_CASELESS));
   GMatchInfo* match = nullptr;
   if (pattern && g_regex_match_full(pattern.get(), text.data(), text.size(), 0, GRegexMatchFlags{}, &match, nullptr)) {
     do {

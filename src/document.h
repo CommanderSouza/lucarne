@@ -10,8 +10,9 @@
 
 namespace lucarne {
 
-// The toolkit lays out the entire document on each edit.
-inline constexpr std::size_t maxFileBytes = 256 * 1024;
+// Larger files are refused. The editor lays out only the rows on screen, but each edit still
+// compares and copies the whole text, which stays quick up to this size.
+inline constexpr std::size_t maxFileBytes = 8 * 1024 * 1024;
 
 struct FileVersion {
   std::filesystem::path target;

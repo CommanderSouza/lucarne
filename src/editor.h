@@ -2,6 +2,7 @@
 
 #include "reader_selection.h"
 #include "session.h"
+#include "syntax.h"
 #include "table.h"
 #include "core/timer_manager.h"
 #include "render/animation/animation_manager.h"
@@ -72,6 +73,7 @@ private:
     std::filesystem::path watched;
     // The disk revision already reloaded, offered or refused, so it is not offered again.
     std::optional<FileVersion> seen;
+    SyntaxColors colors;
   };
   struct DialogChoice {
     std::string text;

@@ -5,6 +5,7 @@
 #include <cstdio>
 #include <cstring>
 #include <fcntl.h>
+#include <format>
 #include <glib.h>
 #include <unistd.h>
 #include <vector>
@@ -110,7 +111,7 @@ std::expected<Document, std::string> readDocument(const fs::path& path) {
   if (!S_ISREG(version.metadata.st_mode)) {
     return std::unexpected("Choose a regular text file.");
   }
-  constexpr auto tooLarge = "This version of Lucarne opens files up to 256 KiB.";
+  const auto tooLarge = std::format("Lucarne opens files up to {} MiB.", maxFileBytes / (1024 * 1024));
   if (version.metadata.st_size > static_cast<off_t>(maxFileBytes + utf8Bom.size())) {
     return std::unexpected(tooLarge);
   }

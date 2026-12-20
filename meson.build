@@ -1,5 +1,5 @@
 project('lucarne', 'c', 'cpp',
-  version : '0.5.0',
+  version : '0.6.0',
   meson_version: '>=1.3',
   default_options: ['cpp_std=c++23', 'warning_level=2', 'buildtype=release'],
 )
@@ -30,6 +30,7 @@ executable('lucarne',
     'src/markdown.cpp',
     'src/table.cpp',
     'src/table_view.cpp',
+    'src/syntax.cpp',
     'src/text_tools.cpp',
     'src/session.cpp',
     'src/document.cpp',
@@ -71,6 +72,15 @@ test('session recovery and external revisions', executable('session-test',
 
 test('markdown reading view', executable('markdown-test',
   ['tests/markdown.cpp', 'src/markdown.cpp'],
+  include_directories: include_directories('src'),
+  dependencies: gio,
+))
+test('editor paragraph index', executable('paragraph-test',
+  'tests/paragraph_index.cpp',
+  dependencies: toolkit.get_variable('luciole_paragraph_index_dep'),
+))
+test('syntax colors after edits', executable('syntax-test',
+  ['tests/syntax.cpp', 'src/syntax.cpp'],
   include_directories: include_directories('src'),
   dependencies: gio,
 ))
