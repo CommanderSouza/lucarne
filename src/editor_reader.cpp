@@ -1,6 +1,7 @@
 #include "editor.h"
 
 #include "markdown.h"
+#include "syntax.h"
 #include "table_view.h"
 #include "text_tools.h"
 
@@ -138,6 +139,8 @@ void Editor::buildReader() {
       m_dispatcher.setFocus(nullptr); // Ctrl+C now copies the selection
       m_selection.press(m_surface.renderTarget().renderer(), event.sceneX, event.sceneY, event.time);
       m_surface.requestLayout();
+    } else if (m_selection.empty()) {
+      readerClicked(event.sceneY);
     }
   });
 }
@@ -186,6 +189,8 @@ void Editor::showView() {
     rebuildReader(false);
   } else {
     // Free the rendered blocks; they are rebuilt when the view opens again.
+    dropInlineEdit();
+    m_readerBlocks.clear();
     m_selection.reset();
     auto& content = *m_reader->content();
     while (!content.children().empty()) {
@@ -204,23 +209,54 @@ void Editor::rebuildReader(bool keepScroll) {
     return;
   }
   const float offset = keepScroll ? m_reader->scrollOffset() : 0.0F;
+  // A block being edited stays in edit across a rebuild (a reload, a ticked task).
+  std::optional<std::pair<std::size_t, std::size_t>> resume;
+  if (m_inline) {
+    if (m_inline->tab == &tab() && !m_inline->fresh) {
+      resume.emplace(m_inline->first, m_inline->input->cursorOffset());
+    }
+    dropInlineEdit();
+  }
   m_selection.reset(); // the labels go with the old view
+  m_readerBlocks.clear();
   auto& content = *m_reader->content();
   while (!content.children().empty()) {
     content.removeChild(content.children().back().get());
   }
   const float body = static_cast<float>(m_view.fontSize);
-  const auto blocks = md::parse(tab().state.document.text, colors());
+  const auto& text = tab().state.document.text;
+  const auto blocks = md::parse(text, colors());
+  // Each block's Markdown runs from its first line to the line before the next block, less the
+  // blank lines between them.
+  std::vector<std::string_view> lines;
+  for (std::size_t start = 0; start <= text.size();) {
+    const auto end = std::min(text.find('\n', start), text.size());
+    lines.push_back(std::string_view(text).substr(start, end - start));
+    start = end + 1;
+  }
+  const auto rangeOf = [&](std::size_t index) {
+    const auto first = static_cast<std::size_t>(std::max(blocks[index].line, 0));
+    auto last = index + 1 < blocks.size() ? static_cast<std::size_t>(blocks[index + 1].line) : lines.size();
+    while (last > first + 1 && (last - 1 >= lines.size() || lines[last - 1].find_first_not_of(" \t\r") == std::string_view::npos)) {
+      --last;
+    }
+    return std::pair{first, std::min(last, lines.size())};
+  };
   if (blocks.empty()) {
     content.addChild(ui::label({.text = "This document is empty.", .fontSize = body,
                                 .color = colorSpecFromRole(ColorRole::OnSurfaceVariant)}));
   }
   // Consecutive list items share a tight group, so lists read as one block.
   Flex* list = nullptr;
-  for (const auto& block : blocks) {
+  for (std::size_t index = 0; index < blocks.size(); ++index) {
+    const auto& block = blocks[index];
+    const auto [first, last] = rangeOf(index);
     if (block.kind != md::Block::Kind::ListItem) {
       list = nullptr;
       addBlock(content, block);
+      if (!content.children().empty()) {
+        m_readerBlocks.push_back({content.children().back().get(), first, last});
+      }
       continue;
     }
     if (!list) {
@@ -229,10 +265,254 @@ void Editor::rebuildReader(bool keepScroll) {
       content.addChild(std::move(group));
     }
     addBlock(*list, block);
+    m_readerBlocks.push_back({list->children().back().get(), first, last});
   }
   m_selection.collect(content);
   m_reader->setScrollOffset(offset);
   m_surface.requestLayout();
+  if (resume) {
+    for (std::size_t i = 0; i < m_readerBlocks.size(); ++i) {
+      if (m_readerBlocks[i].first == resume->first) {
+        editBlock(i);
+        if (m_inline) {
+          m_inline->input->selectRange(resume->second, resume->second);
+        }
+        break;
+      }
+    }
+  }
+}
+
+namespace {
+
+// Byte offset where 0-based `line` starts, or the end of the text.
+std::size_t startOfLine(std::string_view text, std::size_t line) {
+  std::size_t at = 0;
+  for (std::size_t i = 0; i < line; ++i) {
+    const auto next = text.find('\n', at);
+    if (next == std::string_view::npos) {
+      return text.size();
+    }
+    at = next + 1;
+  }
+  return at;
+}
+
+} // namespace
+
+void Editor::readerClicked(float sceneY) {
+  // A click that selected nothing edits the block under it; below the last block it starts a new
+  // paragraph. A block being edited goes back to its rendering.
+  std::optional<std::size_t> target;
+  bool below = true;
+  for (std::size_t i = 0; i < m_readerBlocks.size(); ++i) {
+    Node* node = m_readerBlocks[i].node;
+    if (!node->visible()) {
+      continue;
+    }
+    float x = 0.0F;
+    float y = 0.0F;
+    Node::absolutePosition(node, x, y);
+    if (sceneY >= y - 4.0F && sceneY <= y + node->height() + 4.0F) {
+      target = i;
+    }
+    below = below && sceneY > y + node->height() + 4.0F;
+  }
+  if (m_inline) {
+    float x = 0.0F;
+    float y = 0.0F;
+    Node::absolutePosition(m_inline->input, x, y);
+    below = below && sceneY > y + m_inline->input->height() + 4.0F;
+  }
+  const auto first = target ? std::optional(m_readerBlocks[*target].first) : std::nullopt;
+  DeferredCall::callLater([this, first, below, lifetime = std::weak_ptr<int>(m_lifetime)] {
+    if (lifetime.expired() || !reading()) {
+      return;
+    }
+    std::optional<std::size_t> edited;
+    std::ptrdiff_t delta = 0;
+    if (m_inline) {
+      const bool wasFresh = m_inline->fresh;
+      edited = wasFresh ? std::nullopt : std::optional(m_inline->first);
+      delta = finishInlineEdit();
+      if (below && wasFresh) {
+        return; // a click under a new, empty paragraph just closes it
+      }
+    }
+    if (below) {
+      editNewBlock();
+      return;
+    }
+    if (!first) {
+      return;
+    }
+    auto line = static_cast<std::ptrdiff_t>(*first);
+    if (edited && *first > *edited) {
+      line += delta; // the edit above moved this block
+    }
+    for (std::size_t i = 0; i < m_readerBlocks.size(); ++i) {
+      if (static_cast<std::ptrdiff_t>(m_readerBlocks[i].first) == line) {
+        editBlock(i);
+        return;
+      }
+    }
+  });
+}
+
+void Editor::editBlock(std::size_t index) {
+  if (index >= m_readerBlocks.size() || m_inline || !m_editor->enabled() || tableFormat(tab())) {
+    return;
+  }
+  const auto& block = m_readerBlocks[index];
+  auto* parent = dynamic_cast<Flex*>(block.node->parent());
+  if (!parent) {
+    return;
+  }
+  const auto& text = tab().state.document.text;
+  const auto start = startOfLine(text, block.first);
+  auto end = startOfLine(text, block.last);
+  if (end > start && end <= text.size() && text[end - 1] == '\n') {
+    --end; // the block's last line break stays outside it
+    if (end > start && text[end - 1] == '\r') {
+      --end;
+    }
+  }
+  m_inline = InlineEdit{.tab = &tab(), .first = block.first, .lines = block.last - block.first, .start = start, .end = end};
+  const auto source = text.substr(start, end - start);
+  insertInlineEditor(*parent, block.node, source, source.size());
+}
+
+void Editor::editNewBlock() {
+  if (m_inline || !m_editor->enabled() || tableFormat(tab())) {
+    return;
+  }
+  // Before the document's final line break, which stays the last character.
+  const auto& text = tab().state.document.text;
+  auto at = text.size();
+  if (at > 0 && text[at - 1] == '\n') {
+    --at;
+    if (at > 0 && text[at - 1] == '\r') {
+      --at;
+    }
+  }
+  m_inline = InlineEdit{.tab = &tab(), .first = 0, .lines = 0, .start = at, .end = at, .fresh = true};
+  auto& content = *m_reader->content();
+  // "This document is empty." goes while the first block is written.
+  Node* placeholder = m_readerBlocks.empty() && !content.children().empty() ? content.children().back().get() : nullptr;
+  insertInlineEditor(content, placeholder, {}, 0);
+}
+
+void Editor::insertInlineEditor(Flex& parent, Node* replaced, const std::string& source, std::size_t caret) {
+  auto input = std::make_unique<Input>();
+  Input* field = input.get();
+  field->setMultiline(true);
+  field->setWrap(true);
+  field->setLineEnding(tab().state.document.lineEnding);
+  field->setFontSize(static_cast<float>(m_view.fontSize));
+  field->setFontFamily(m_view.font);
+  field->setSurfaceRole(ColorRole::SurfaceContainerLow);
+  field->setFrameRadius(Style::radiusMd);
+  field->setHorizontalPadding(Style::spaceSm);
+  // Coloured like the editor, with colours of its own so the document's stay as they are.
+  auto syntax = std::make_shared<SyntaxColors>();
+  field->setHighlight([syntax](std::string_view value, std::size_t from, std::size_t to) {
+    return syntax->markup(Language::Markdown, value, from, to, syntaxPalette());
+  });
+  field->setValue(source);
+  field->setSize(1.0F, static_cast<float>(m_view.fontSize) * 1.5F + 2 * Style::spaceSm);
+  field->setOnChange([this](const std::string& value) { inlineChanged(value); });
+  std::size_t at = parent.children().size();
+  if (replaced) {
+    for (std::size_t i = 0; i < parent.children().size(); ++i) {
+      if (parent.children()[i].get() == replaced) {
+        at = i + 1;
+      }
+    }
+    replaced->setVisible(false);
+    replaced->setParticipatesInLayout(false);
+  }
+  parent.insertChildAt(at, std::move(input));
+  m_inline->input = field;
+  m_selection.clear();
+  m_dispatcher.setFocus(field->inputArea());
+  const auto position = std::min(caret, source.size());
+  field->selectRange(position, position);
+  m_surface.requestLayout();
+}
+
+void Editor::inlineChanged(const std::string& value) {
+  if (!m_inline || m_inline->tab != &tab()) {
+    return;
+  }
+  const auto& text = tab().state.document.text;
+  std::string replacement = value;
+  if (m_inline->fresh) {
+    if (value.empty()) {
+      return; // nothing written yet: the document stays as it was
+    }
+    // A new paragraph needs a blank line after the one before it.
+    const std::string_view before = std::string_view(text).substr(0, m_inline->start);
+    const auto& ending = tab().state.document.lineEnding;
+    const bool blankBefore = before.ends_with("\n\n") || before.ends_with("\n\r\n");
+    const std::string separator = before.empty() || blankBefore ? ""
+                                  : before.ends_with('\n')     ? ending
+                                                               : ending + ending;
+    m_inlineApplying = true;
+    m_editor->replaceRange(m_inline->start, m_inline->end, separator);
+    m_inlineApplying = false;
+    m_inline->start += separator.size();
+    m_inline->end = m_inline->start;
+    m_inline->fresh = false;
+  }
+  // Through the editor, so the change has its undo step, marks the tab changed and is kept in the session.
+  m_inlineApplying = true;
+  m_editor->replaceRange(m_inline->start, m_inline->end, replacement);
+  m_inlineApplying = false;
+  m_inline->end = m_inline->start + replacement.size();
+  m_surface.requestLayout();
+}
+
+std::ptrdiff_t Editor::finishInlineEdit() {
+  if (!m_inline) {
+    return 0;
+  }
+  const auto& text = tab().state.document.text;
+  const auto now = static_cast<std::ptrdiff_t>(std::count(text.begin() + static_cast<std::ptrdiff_t>(m_inline->start),
+                                                          text.begin() + static_cast<std::ptrdiff_t>(std::min(m_inline->end, text.size())), '\n')) + 1;
+  const auto delta = m_inline->fresh ? 0 : now - static_cast<std::ptrdiff_t>(m_inline->lines);
+  if (m_dispatcher.focusedArea() == m_inline->input->inputArea()) {
+    m_dispatcher.setFocus(nullptr);
+  }
+  m_inline.reset();
+  if (reading()) {
+    rebuildReader();
+  }
+  return delta;
+}
+
+void Editor::dropInlineEdit() {
+  if (!m_inline) {
+    return;
+  }
+  if (m_dispatcher.focusedArea() == m_inline->input->inputArea()) {
+    m_dispatcher.setFocus(nullptr);
+  }
+  m_inline->input->setEnabled(false);
+  m_inline.reset();
+}
+
+void Editor::fitInlineEdit() {
+  if (!m_inline || m_inline->input->width() <= 1.0F) {
+    return;
+  }
+  // The editor grows with its text, so the page scrolls instead of the block.
+  auto* input = m_inline->input;
+  const float height = std::max(input->documentHeight(), static_cast<float>(m_view.fontSize) * 1.5F) + 2 * Style::spaceSm;
+  if (std::abs(input->height() - height) > 0.5F) {
+    input->setSize(input->width(), height);
+    input->scrollToY(0.0F);
+    m_surface.requestLayout();
+  }
 }
 
 void Editor::addRuns(Flex& parent, const std::vector<md::Run>& runs, float fontSize, bool bold, ColorRole color) {

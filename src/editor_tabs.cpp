@@ -444,7 +444,7 @@ void Editor::addTab(TabState state) {
     sync();
     updatePanel();
     updateSearch(false);
-    if (tab == &this->tab() && reading()) {
+    if (tab == &this->tab() && reading() && !m_inlineApplying) {
       rebuildReader();
     }
     queueSession();

@@ -263,6 +263,7 @@ void Editor::layout() {
     m_reader->setViewportPaddingH(Style::spaceSm);
     m_reader->content()->setPadding(0.0F, side - Style::spaceSm, 0.0F, side - Style::spaceSm);
     m_reader->arrange(renderer, {0, 0, editorWidth, bodyHeight});
+    fitInlineEdit();
     m_selection.relayout(renderer);
   }
   if (m_table->visible()) {
@@ -409,6 +410,10 @@ void Editor::key(const KeyboardEvent& event) {
     if (KeySymbol::isEnter(event.sym) && event.modifiers == KeyMod::Shift
         && m_dispatcher.focusedArea() == m_query->inputArea()) {
       findNext(-1);
+      return;
+    }
+    if (event.sym == XKB_KEY_Escape && m_inline) {
+      finishInlineEdit(); // a block edited in the reading view shows rendered again
       return;
     }
     if (event.sym == XKB_KEY_Escape) {

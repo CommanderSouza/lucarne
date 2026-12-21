@@ -43,12 +43,13 @@ FileChooser portal. On Umbriel this can be
 | `Ctrl+C` in a table | Copy the selected row, in the file's own format |
 | Arrows, `Page Up/Down`, `Space`, `Home/End` in the reading view | Scroll |
 | `Ctrl+C` / `Ctrl+A` in the reading view | Copy the selected text / select everything |
+| Click / `Esc` in the reading view | Edit a block in place / show it rendered again |
 | `F5` | Reload the file from disk |
 | `Ctrl+Q` | Quit and keep the editing session |
 | `Ctrl+F` / `Ctrl+H` | Find / Find and Replace |
 | `Enter` / `Shift+Enter` in Find | Next / previous match |
 | `F3` / `Shift+F3` | Next / previous match while Find is open |
-| `Esc` | Close Find, then the sidebar |
+| `Esc` | Close a block edited in the reading view, then Find, then the sidebar |
 | `Ctrl+,` | Preferences |
 | `Tab` / `Shift+Tab` | Indent / outdent |
 | `Ctrl+A`, `Ctrl+X/C/V` | Select all, cut/copy/paste |
@@ -57,9 +58,13 @@ FileChooser portal. On Umbriel this can be
 Markdown documents have a **reading view** (the book button, `Ctrl+E`): headings,
 lists, task boxes you can tick, quotes, callouts, code blocks, tables and frontmatter,
 in a centred column. Links to websites open in the browser, links to other Markdown
-files open in a new tab. Select text with the mouse (drag, double-click a word,
-triple-click a paragraph) and copy it with `Ctrl+C`; `Ctrl+A` selects everything. The parser comes from Carnet, its sibling notes app. Each tab
-remembers which view it shows.
+files open in a new tab. The reading view is editable, like Obsidian's Live Preview a block
+at a time: click a paragraph, heading, list item, table or code block and it turns into its
+Markdown, where you type, while the rest stays rendered. `Esc`, or a click on another block,
+shows it rendered again, and a click below the last block starts a new paragraph. Typing there
+changes the document as typing in the editor does, with the same undo and saving. Drag to
+select text and copy it with `Ctrl+C`; `Ctrl+A` selects everything. The parser comes from
+Carnet, its sibling notes app. Each tab remembers which view it shows.
 
 TSV and CSV files have a **table view** (the table button, `Ctrl+E`): the header row stays
 at the top while the rows scroll, every other row is shaded, and each column is sized from
@@ -138,7 +143,7 @@ From the project root, create the local source archive and run `makepkg` with th
 meson and ninja pinned in `mise.toml` (the other build dependencies come from pacman):
 
 ```sh
-tar -czf packaging/arch/lucarne-0.6.0.tar.gz --transform='s,^,lucarne-0.6.0/,' \
+tar -czf packaging/arch/lucarne-0.7.0.tar.gz --transform='s,^,lucarne-0.7.0/,' \
   meson.build src assets subprojects/luciole.wrap subprojects/packagefiles tests LICENSE README.md
 PKGDEST=$PWD/dist mise exec -- makepkg -D packaging/arch -Cfd
 ```

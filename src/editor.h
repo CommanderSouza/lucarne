@@ -162,6 +162,18 @@ private:
   void openLink(const std::string& target);
   void toggleTask(int line);
   bool readerKey(std::uint32_t sym, std::uint32_t modifiers);
+  // The reading view edited in place, like Obsidian's Live Preview a block at a time: a click on a
+  // block turns it into its Markdown, typed straight into the document (with the editor's undo).
+  void readerClicked(float sceneY);
+  void editBlock(std::size_t index);
+  void editNewBlock(); // a new paragraph at the end of the document
+  void insertInlineEditor(Flex& parent, Node* replaced, const std::string& source, std::size_t caret);
+  void inlineChanged(const std::string& text);
+  // Shows the block rendered again; returns how many lines the edit added (or took away).
+  std::ptrdiff_t finishInlineEdit();
+  // Closes the editor without a rebuild, when the view goes away or is rebuilt.
+  void dropInlineEdit();
+  void fitInlineEdit();
   // Changes made by other programs (editor_files.cpp).
   void watchTabs();
   void scheduleDiskCheck();
@@ -202,6 +214,25 @@ private:
   TableView* m_table = nullptr;
   ReaderSelection m_selection;
   bool m_readerDragging = false;
+  // Reading view blocks and the source lines [first, last) each one shows.
+  struct ReaderBlock {
+    Node* node = nullptr;
+    std::size_t first = 0;
+    std::size_t last = 0;
+  };
+  std::vector<ReaderBlock> m_readerBlocks;
+  // The block being edited in place: its bytes [start, end) in the document.
+  struct InlineEdit {
+    Input* input = nullptr;
+    const void* tab = nullptr;
+    std::size_t first = 0; // its first line
+    std::size_t lines = 0; // its line count before the edit
+    std::size_t start = 0;
+    std::size_t end = 0;
+    bool fresh = false;    // a new paragraph at the end, not yet separated from the one before
+  };
+  std::optional<InlineEdit> m_inline;
+  bool m_inlineApplying = false; // the document changes from the block editor: no rebuild
   Timer m_diskTimer;
   bool m_diskPending = false;
   Box* m_menuFrame = nullptr;
