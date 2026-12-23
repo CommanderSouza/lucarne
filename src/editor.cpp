@@ -33,6 +33,16 @@ std::unique_ptr<Button> toolbarButton(Button** out, std::string glyph, std::stri
                      .controlHeight = Style::controlHeightSm, .variant = ButtonVariant::Ghost,
                      .tooltip = std::move(tooltip), .minWidth = Style::controlHeightSm, .onClick = std::move(click)});
 }
+
+// The edit menu's entries; their ids follow the actions'.
+enum EditId { EditCut = 100, EditCopy, EditPaste, EditSelectAll, EditUndo, EditRedo };
+
+bool inside(const Node* node, float x, float y) {
+  float nx = 0.0F;
+  float ny = 0.0F;
+  Node::absolutePosition(node, nx, ny);
+  return node->visible() && x >= nx && y >= ny && x < nx + node->width() && y < ny + node->height();
+}
 } // namespace
 
 Editor::Editor(WaylandConnection& connection, RenderContext& renderer, TextInputService& textInput,
@@ -141,7 +151,8 @@ void Editor::buildScene() {
   m_root->addChild(ui::label({.out = &m_position, .fontSize = Style::fontSizeCaption,
                              .color = colorSpecFromRole(ColorRole::OnSurfaceVariant), .maxLines = 1}));
 
-  auto dismiss = ui::inputArea({.out = &m_menuDismiss, .acceptedButtons = InputArea::buttonMask(BTN_LEFT),
+  auto dismiss = ui::inputArea({.out = &m_menuDismiss,
+                                .acceptedButtons = InputArea::buttonMask({BTN_LEFT, BTN_RIGHT}),
                                 .visible = false, .onPress = [this](const InputArea::PointerData& event) {
     if (event.pressed) {
       setMenu(false);
@@ -156,30 +167,15 @@ void Editor::buildScene() {
   m_menu = menu.get();
   menu->setCompact(true);
   menu->setMenuWidth(menuWidth);
-  menu->setEntries({
-      {.id = static_cast<int>(Action::New), .label = "New Tab", .glyph = "file-plus", .shortcut = "Ctrl+T"},
-      {.id = static_cast<int>(Action::Rename), .label = "Rename Tab", .glyph = "pencil", .shortcut = "F2"},
-      {.id = static_cast<int>(Action::Open), .label = "Open…", .glyph = "folder-open", .shortcut = "Ctrl+O"},
-      {.id = static_cast<int>(Action::Save), .label = "Save", .glyph = "device-floppy", .shortcut = "Ctrl+S"},
-      {.id = static_cast<int>(Action::SaveAs), .label = "Save As…", .glyph = "file-export", .shortcut = "Ctrl+Shift+S"},
-      {.id = static_cast<int>(Action::Reload), .label = "Reload", .glyph = "refresh", .shortcut = "F5"},
-      {.label = "", .separator = true},
-      {.id = static_cast<int>(Action::Undo), .label = "Undo", .glyph = "arrow-back-up", .shortcut = "Ctrl+Z"},
-      {.id = static_cast<int>(Action::Redo), .label = "Redo", .glyph = "arrow-forward-up", .shortcut = "Ctrl+Shift+Z"},
-      {.label = "", .separator = true},
-      {.id = static_cast<int>(Action::Find), .label = "Find", .glyph = "search", .shortcut = "Ctrl+F"},
-      {.id = static_cast<int>(Action::Replace), .label = "Find and Replace", .glyph = "replace", .shortcut = "Ctrl+H"},
-      {.id = static_cast<int>(Action::Reading), .label = "Reading View", .glyph = "book", .shortcut = "Ctrl+E"},
-      {.id = static_cast<int>(Action::Info), .label = "Document Info", .glyph = "info-circle"},
-      {.id = static_cast<int>(Action::Preferences), .label = "Preferences", .glyph = "settings", .shortcut = "Ctrl+,"},
-      {.id = static_cast<int>(Action::Recents), .label = "Recent Documents", .glyph = "history", .shortcut = "Ctrl+Shift+O"},
-      {.label = "", .separator = true},
-      {.id = static_cast<int>(Action::Close), .label = "Close Tab", .glyph = "x", .shortcut = "Ctrl+W"},
-      {.id = static_cast<int>(Action::Quit), .label = "Quit", .glyph = "logout", .shortcut = "Ctrl+Q"},
-  });
+  menu->setEntries(mainMenuEntries());
   menu->setOnActivate([this](const ContextMenuControlEntry& entry) {
+    const auto target = m_menuTarget;
     setMenu(false);
-    activate(static_cast<Action>(entry.id));
+    if (target == EditTarget::None) {
+      activate(static_cast<Action>(entry.id));
+    } else {
+      runEdit(target, entry.id);
+    }
   });
   menuFrame->addChild(std::move(menu));
   m_root->addChild(std::move(menuFrame));
@@ -277,12 +273,19 @@ void Editor::layout() {
   if (m_menuFrame->visible()) {
     const auto height = m_menu->measure(renderer, {}).height;
     m_menuDismiss->arrange(renderer, {0, 0, w, h});
-    // Directly under the menu button, right edges aligned.
-    float buttonX = 0.0F;
-    float buttonY = 0.0F;
-    Node::absolutePosition(m_more, buttonX, buttonY);
-    const float menuX = std::max(edge, buttonX + m_more->width() - menuWidth);
-    m_menuFrame->arrange(renderer, {menuX, buttonY + m_more->height() + 2.0F, menuWidth, height});
+    if (m_menuTarget != EditTarget::None) {
+      // At the pointer, kept inside the window; above it when there is no room below.
+      const float menuX = std::clamp(m_menuX, edge, std::max(edge, w - menuWidth - edge));
+      const float below = m_menuY + height <= h - edge ? m_menuY : m_menuY - height;
+      m_menuFrame->arrange(renderer, {menuX, std::clamp(below, edge, std::max(edge, h - height - edge)), menuWidth, height});
+    } else {
+      // Directly under the menu button, right edges aligned.
+      float buttonX = 0.0F;
+      float buttonY = 0.0F;
+      Node::absolutePosition(m_more, buttonX, buttonY);
+      const float menuX = std::max(edge, buttonX + m_more->width() - menuWidth);
+      m_menuFrame->arrange(renderer, {menuX, buttonY + m_more->height() + 2.0F, menuWidth, height});
+    }
     m_menu->arrange(renderer, {0, 0, menuWidth, height});
   }
   if (m_dialogShade->visible()) {
@@ -319,6 +322,11 @@ void Editor::pointer(const PointerEvent& event) {
     m_dispatcher.pointerMotion(x, y, event.serial);
     break;
   case PointerEvent::Type::Button:
+    // A right-click on the text opens the edit menu; the text never sees it, so the selection stays.
+    if (event.button == BTN_RIGHT && event.pressed && !m_dialogShade->visible() && !m_menuFrame->visible()
+        && !m_tabDrag && openEditMenu(x, y)) {
+      break;
+    }
     if (!m_dispatcher.pointerButton(x, y, event.button, event.pressed, event.serial, event.time, event.touch)
         && event.pressed && event.button == BTN_LEFT && y < headerHeight
         && !m_dialogShade->visible()) {
@@ -447,13 +455,23 @@ void Editor::setMenu(bool open) {
     m_dropdown->closeSelectDropdown();
     cancelTabDrag();
   }
+  if (open && m_menuTarget == EditTarget::None) {
+    m_menu->setEntries(mainMenuEntries());
+  }
   m_menuFrame->setVisible(open);
   m_menuDismiss->setVisible(open);
   if (open) {
     m_dispatcher.setFocus(nullptr);
     m_menu->setHighlightedIndex(0);
   } else {
-    focusEditor();
+    // Back to what the menu was opened on: the block being edited, the reading view or the editor.
+    const auto target = m_menuTarget;
+    m_menuTarget = EditTarget::None;
+    if (target == EditTarget::Inline && m_inline && m_inline->input) {
+      m_dispatcher.setFocus(m_inline->input->inputArea());
+    } else if (target != EditTarget::Reader && target != EditTarget::Table) {
+      focusEditor();
+    }
   }
   m_surface.requestLayout();
 }
@@ -555,6 +573,105 @@ void Editor::activate(Action action) {
     return;
   }
   runAction(action);
+}
+
+std::vector<ContextMenuControlEntry> Editor::mainMenuEntries() {
+  return {
+    {.id = static_cast<int>(Action::New), .label = "New Tab", .glyph = "file-plus", .shortcut = "Ctrl+T"},
+    {.id = static_cast<int>(Action::Rename), .label = "Rename Tab", .glyph = "pencil", .shortcut = "F2"},
+    {.id = static_cast<int>(Action::Open), .label = "Open…", .glyph = "folder-open", .shortcut = "Ctrl+O"},
+    {.id = static_cast<int>(Action::Save), .label = "Save", .glyph = "device-floppy", .shortcut = "Ctrl+S"},
+    {.id = static_cast<int>(Action::SaveAs), .label = "Save As…", .glyph = "file-export", .shortcut = "Ctrl+Shift+S"},
+    {.id = static_cast<int>(Action::Reload), .label = "Reload", .glyph = "refresh", .shortcut = "F5"},
+    {.label = "", .separator = true},
+    {.id = static_cast<int>(Action::Undo), .label = "Undo", .glyph = "arrow-back-up", .shortcut = "Ctrl+Z"},
+    {.id = static_cast<int>(Action::Redo), .label = "Redo", .glyph = "arrow-forward-up", .shortcut = "Ctrl+Shift+Z"},
+    {.label = "", .separator = true},
+    {.id = static_cast<int>(Action::Find), .label = "Find", .glyph = "search", .shortcut = "Ctrl+F"},
+    {.id = static_cast<int>(Action::Replace), .label = "Find and Replace", .glyph = "replace", .shortcut = "Ctrl+H"},
+    {.id = static_cast<int>(Action::Reading), .label = "Reading View", .glyph = "book", .shortcut = "Ctrl+E"},
+    {.id = static_cast<int>(Action::Info), .label = "Document Info", .glyph = "info-circle"},
+    {.id = static_cast<int>(Action::Preferences), .label = "Preferences", .glyph = "settings", .shortcut = "Ctrl+,"},
+    {.id = static_cast<int>(Action::Recents), .label = "Recent Documents", .glyph = "history", .shortcut = "Ctrl+Shift+O"},
+    {.label = "", .separator = true},
+    {.id = static_cast<int>(Action::Close), .label = "Close Tab", .glyph = "x", .shortcut = "Ctrl+W"},
+    {.id = static_cast<int>(Action::Quit), .label = "Quit", .glyph = "logout", .shortcut = "Ctrl+Q"},
+  };
+}
+
+bool Editor::openEditMenu(float x, float y) {
+  if (!inside(m_editorLayer, x, y)) {
+    return false;
+  }
+  EditTarget target = EditTarget::Editor;
+  if (reading()) {
+    target = m_table->visible() ? EditTarget::Table
+           : m_inline && m_inline->input && inside(m_inline->input, x, y) ? EditTarget::Inline
+                                                                          : EditTarget::Reader;
+  } else if (!m_editor->enabled() || !m_editor->visible()) {
+    return false;
+  }
+  std::vector<ContextMenuControlEntry> entries;
+  if (target == EditTarget::Editor || target == EditTarget::Inline) {
+    const Input* input = target == EditTarget::Inline ? m_inline->input : m_editor;
+    const bool selection = input->anchorOffset() != input->cursorOffset();
+    entries = {
+        {.id = EditCut, .label = "Cut", .enabled = selection, .glyph = "cut", .shortcut = "Ctrl+X"},
+        {.id = EditCopy, .label = "Copy", .enabled = selection, .glyph = "copy", .shortcut = "Ctrl+C"},
+        {.id = EditPaste, .label = "Paste", .glyph = "clipboard", .shortcut = "Ctrl+V"},
+        {.id = EditSelectAll, .label = "Select All", .glyph = "select-all", .shortcut = "Ctrl+A"},
+    };
+    if (target == EditTarget::Editor) {
+      entries.push_back({.label = "", .separator = true});
+      entries.push_back({.id = EditUndo, .label = "Undo", .glyph = "arrow-back-up", .shortcut = "Ctrl+Z"});
+      entries.push_back({.id = EditRedo, .label = "Redo", .glyph = "arrow-forward-up", .shortcut = "Ctrl+Shift+Z"});
+    }
+  } else if (target == EditTarget::Reader) {
+    entries = {
+        {.id = EditCopy, .label = "Copy", .enabled = !m_selection.empty(), .glyph = "copy", .shortcut = "Ctrl+C"},
+        {.id = EditSelectAll, .label = "Select All", .glyph = "select-all", .shortcut = "Ctrl+A"},
+    };
+  } else {
+    entries = {{.id = EditCopy, .label = "Copy Row", .glyph = "copy", .shortcut = "Ctrl+C"}};
+  }
+  m_dropdown->closeSelectDropdown();
+  m_menu->setEntries(std::move(entries));
+  m_menuTarget = target;
+  m_menuX = x;
+  m_menuY = y;
+  setMenu(true);
+  return true;
+}
+
+void Editor::runEdit(EditTarget target, int id) {
+  if (target == EditTarget::Reader || target == EditTarget::Table) {
+    // The same keys as typed: the reading view and the table copy and select on their own.
+    const auto sym = id == EditSelectAll ? XKB_KEY_a : XKB_KEY_c;
+    if (target == EditTarget::Table) {
+      m_table->key(sym, KeyMod::Ctrl);
+    } else {
+      readerKey(sym, KeyMod::Ctrl);
+    }
+    m_surface.requestLayout();
+    return;
+  }
+  if (id == EditUndo || id == EditRedo) {
+    activate(id == EditUndo ? Action::Undo : Action::Redo);
+    return;
+  }
+  Input* input = target == EditTarget::Inline ? (m_inline ? m_inline->input : nullptr) : m_editor;
+  if (!input) {
+    return;
+  }
+  m_dispatcher.setFocus(input->inputArea());
+  if (id == EditSelectAll) {
+    input->selectAll();
+    m_surface.requestLayout();
+    return;
+  }
+  const auto sym = id == EditCut ? XKB_KEY_x : id == EditCopy ? XKB_KEY_c : XKB_KEY_v;
+  m_dispatcher.keyEvent(sym, 0, KeyMod::Ctrl, true);
+  m_dispatcher.keyEvent(sym, 0, KeyMod::Ctrl, false);
 }
 
 void Editor::runAction(Action action) {

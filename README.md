@@ -44,6 +44,7 @@ FileChooser portal. On Umbriel this can be
 | Arrows, `Page Up/Down`, `Space`, `Home/End` in the reading view | Scroll |
 | `Ctrl+C` / `Ctrl+A` in the reading view | Copy the selected text / select everything |
 | Click / `Esc` in the reading view | Edit a block in place / show it rendered again |
+| Right-click the text | Edit menu: Cut, Copy, Paste, Select All, Undo, Redo; Copy and Select All in the reading view, Copy Row in a table |
 | `F5` | Reload the file from disk |
 | `Ctrl+Q` | Quit and keep the editing session |
 | `Ctrl+F` / `Ctrl+H` | Find / Find and Replace |

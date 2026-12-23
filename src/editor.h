@@ -18,6 +18,7 @@
 class Box;
 class Button;
 class ContextMenuControl;
+struct ContextMenuControlEntry;
 class Flex;
 class Input;
 class InputArea;
@@ -104,6 +105,11 @@ private:
   void key(const KeyboardEvent& event);
   void focusEditor();
   void setMenu(bool open);
+  // The right-click menu: what it acts on, opened where the pointer is.
+  enum class EditTarget { None, Editor, Inline, Reader, Table };
+  static std::vector<ContextMenuControlEntry> mainMenuEntries();
+  bool openEditMenu(float x, float y);
+  void runEdit(EditTarget target, int id);
   void showDialog(std::string title, std::string message, DialogChoice other, DialogChoice primary);
   void dismissDialog();
   void chooseDialog(const DialogChoice& choice);
@@ -238,6 +244,9 @@ private:
   Box* m_menuFrame = nullptr;
   InputArea* m_menuDismiss = nullptr;
   ContextMenuControl* m_menu = nullptr;
+  EditTarget m_menuTarget = EditTarget::None; // None: the main menu
+  float m_menuX = 0.0F;
+  float m_menuY = 0.0F;
   Box* m_dialogShade = nullptr;
   Flex* m_dialog = nullptr;
   Label* m_dialogTitle = nullptr;
