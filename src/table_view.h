@@ -6,6 +6,7 @@
 #include "ui/controls/virtual_list_view.h"
 
 #include <cstdint>
+#include <functional>
 #include <optional>
 #include <string>
 #include <vector>
@@ -29,6 +30,11 @@ public:
   // Arrows, Page Up/Down and Home/End move the selected row; Ctrl+C copies it in the file's
   // format. Returns true when the key was used.
   bool key(std::uint32_t sym, std::uint32_t modifiers);
+  // Selects a row and scrolls to it.
+  void select(std::size_t index);
+  std::optional<std::size_t> selected() const noexcept { return m_selected; }
+  // The rows with a cell that `matches`, for Find.
+  std::vector<std::size_t> findRows(const std::function<bool(std::string_view)>& matches) const;
 
 private:
   class Rows final : public VirtualListAdapter {
@@ -54,7 +60,6 @@ private:
     std::vector<Label*> cells;
   };
 
-  void select(std::size_t index);
   void fillCells(Row& row, const std::vector<std::string>& cells, bool header);
 
   table::Table m_table;

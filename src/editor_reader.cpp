@@ -17,6 +17,7 @@
 #include <algorithm>
 #include <cmath>
 #include <linux/input-event-codes.h>
+#include <utility>
 #include <xkbcommon/xkbcommon.h>
 
 // The reading view: a Markdown tab shown rendered, with the same block layout as Carnet's, or a
@@ -166,9 +167,10 @@ void Editor::setReading(bool on) {
     setStatus("The reading view is for Markdown, TSV and CSV documents.");
     return;
   }
-  if (on && m_searchBar->visible()) {
-    setSearch(false);
+  if (on && m_replacing) {
+    setSearch(true); // replacing is for the text itself
   }
+  m_searchSelect = m_searchBar->visible(); // the other view goes to the match nearest its place
   tab().state.reading = on;
   showView();
   queueSession();
@@ -184,8 +186,11 @@ void Editor::showView() {
   m_editor->setVisible(!read);
   m_reader->setVisible(read && !table);
   m_table->setVisible(read && table);
+  const bool searching = m_dispatcher.focusedArea() == m_query->inputArea();
   if (read) {
-    m_dispatcher.setFocus(nullptr);
+    if (!searching) {
+      m_dispatcher.setFocus(nullptr);
+    }
     rebuildReader(false);
   } else {
     // Free the rendered blocks; they are rebuilt when the view opens again.
@@ -197,7 +202,10 @@ void Editor::showView() {
       content.removeChild(content.children().back().get());
     }
     m_table->setText({}, table::Format::Tsv, {}, static_cast<float>(m_view.fontSize));
-    focusEditor();
+    if (!searching) {
+      focusEditor();
+    }
+    updateSearch(std::exchange(m_searchSelect, false));
   }
   m_surface.requestLayout();
 }
@@ -205,6 +213,7 @@ void Editor::showView() {
 void Editor::rebuildReader(bool keepScroll) {
   if (const auto format = tableFormat(tab())) {
     m_table->setText(tab().state.document.text, *format, m_view.font, static_cast<float>(m_view.fontSize));
+    updateSearch(std::exchange(m_searchSelect, false));
     m_surface.requestLayout();
     return;
   }
@@ -268,6 +277,7 @@ void Editor::rebuildReader(bool keepScroll) {
     m_readerBlocks.push_back({list->children().back().get(), first, last});
   }
   m_selection.collect(content);
+  m_searchPending = m_searchBar->visible();
   m_reader->setScrollOffset(offset);
   m_surface.requestLayout();
   if (resume) {
@@ -437,6 +447,7 @@ void Editor::insertInlineEditor(Flex& parent, Node* replaced, const std::string&
   m_dispatcher.setFocus(field->inputArea());
   const auto position = std::min(caret, source.size());
   field->selectRange(position, position);
+  updateSearch(false); // the block's own text is not on the page while it is edited
   m_surface.requestLayout();
 }
 

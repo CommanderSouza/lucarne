@@ -136,8 +136,10 @@ private:
   void updatePanel();
   void refreshRecents();
   void setSearch(bool show, bool replace = false);
+  // Searches again; `select` also goes to the nearest match, otherwise the view stays put.
   void updateSearch(bool select = true);
   void findNext(int delta);
+  void showMatchCount();
   void replaceMatches(bool all);
   bool indentKey(Tab& tab, std::uint32_t sym, std::uint32_t modifiers);
   void chooseFile(bool saveAs);
@@ -326,8 +328,13 @@ private:
   Button* m_replaceAll = nullptr;
   bool m_matchCase = false;
   bool m_replacing = false;
-  std::vector<std::pair<std::size_t, std::size_t>> m_matches;
-  std::optional<std::size_t> m_match;
+  std::vector<std::pair<std::size_t, std::size_t>> m_matches; // in the text, while editing
+  std::vector<std::size_t> m_matchRows; // table view: the rows that hold a match
+  std::size_t m_matchTotal = 0;
+  std::optional<std::size_t> m_match; // the current one
+  float m_matchFrom = 0.0F; // reading view: where the last match was, in the scene
+  bool m_searchPending = false; // the reading view was rebuilt: search it once it is laid out
+  bool m_searchSelect = false;  // and go to the nearest match
 
   std::optional<Action> m_afterSave;
   bool m_working = false;

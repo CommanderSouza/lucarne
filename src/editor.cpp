@@ -19,6 +19,7 @@
 #include <format>
 #include <linux/input-event-codes.h>
 #include <stdexcept>
+#include <utility>
 #include <xkbcommon/xkbcommon.h>
 
 namespace lucarne {
@@ -261,6 +262,10 @@ void Editor::layout() {
     m_reader->arrange(renderer, {0, 0, editorWidth, bodyHeight});
     fitInlineEdit();
     m_selection.relayout(renderer);
+    if (m_searchPending && m_reader->visible()) {
+      m_searchPending = false;
+      updateSearch(std::exchange(m_searchSelect, false));
+    }
   }
   if (m_table->visible()) {
     m_table->arrange(renderer, {margin, edge, std::max(1.0F, editorWidth - 2 * margin), std::max(1.0F, bodyHeight - edge)});
@@ -712,13 +717,8 @@ void Editor::runAction(Action action) {
   case Action::Info: setPanel(m_panel == Panel::Info ? Panel::None : Panel::Info); break;
   case Action::Preferences: setPanel(m_panel == Panel::Preferences ? Panel::None : Panel::Preferences); break;
   case Action::Recents: setPanel(m_panel == Panel::Recents ? Panel::None : Panel::Recents); break;
-  case Action::Find:
-  case Action::Replace:
-    if (reading()) {
-      setReading(false);
-    }
-    setSearch(true, action == Action::Replace);
-    break;
+  case Action::Find: setSearch(true); break;
+  case Action::Replace: setSearch(true, true); break;
   case Action::Rename: beginRename(&tab()); break;
   case Action::Reading: setReading(!reading()); break;
   case Action::Reload: reloadTab(&tab()); break;

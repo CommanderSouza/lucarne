@@ -140,6 +140,16 @@ void TableView::select(std::size_t index) {
   markLayoutDirty();
 }
 
+std::vector<std::size_t> TableView::findRows(const std::function<bool(std::string_view)>& matches) const {
+  std::vector<std::size_t> rows;
+  for (std::size_t i = 0; i < rowCount(); ++i) {
+    if (std::ranges::any_of(m_table.rows[i + 1], [&](const std::string& cell) { return matches(cell); })) {
+      rows.push_back(i);
+    }
+  }
+  return rows;
+}
+
 bool TableView::key(std::uint32_t sym, std::uint32_t modifiers) {
   if (rowCount() == 0) {
     return false;

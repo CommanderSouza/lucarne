@@ -47,7 +47,7 @@ FileChooser portal. On Umbriel this can be
 | Right-click the text | Edit menu: Cut, Copy, Paste, Select All, Undo, Redo; Copy and Select All in the reading view, Copy Row in a table |
 | `F5` | Reload the file from disk |
 | `Ctrl+Q` | Quit and keep the editing session |
-| `Ctrl+F` / `Ctrl+H` | Find / Find and Replace |
+| `Ctrl+F` / `Ctrl+H` | Find, in any view / Find and Replace, which goes to editing |
 | `Enter` / `Shift+Enter` in Find | Next / previous match |
 | `F3` / `Shift+F3` | Next / previous match while Find is open |
 | `Esc` | Close a block edited in the reading view, then Find, then the sidebar |
@@ -65,7 +65,8 @@ Markdown, where you type, while the rest stays rendered. `Esc`, or a click on an
 shows it rendered again, and a click below the last block starts a new paragraph. Typing there
 changes the document as typing in the editor does, with the same undo and saving. Drag to
 select text and copy it with `Ctrl+C`; `Ctrl+A` selects everything. The parser comes from
-Carnet, its sibling notes app. Each tab remembers which view it shows.
+Carnet, its sibling notes app. Each tab remembers which view it shows. Find works here too: it
+matches the text as it reads, also across links and bold words, and marks every match.
 
 TSV and CSV files have a **table view** (the table button, `Ctrl+E`): the header row stays
 at the top while the rows scroll, every other row is shaded, and each column is sized from
@@ -73,7 +74,8 @@ its contents. Only the rows on screen are drawn, so files with thousands of rows
 smoothly. CSV follows RFC 4180, so quoted fields may hold commas, quotes and line breaks.
 Files that separate fields with semicolons, as spreadsheets write them where the comma is the
 decimal mark, are read too; the separator is taken from the first row.
-The footer shows the number of rows and columns. Editing stays in the text view.
+The footer shows the number of rows and columns. Find goes from row to row that holds a match.
+Editing stays in the text view.
 
 The **Document** sidebar shows the filename and location, language, encoding,
 line endings, indentation settings and text statistics. Syntax coloring is

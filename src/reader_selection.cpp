@@ -3,7 +3,6 @@
 #include "render/scene/rect_node.h"
 #include "ui/controls/flex.h"
 #include "ui/controls/label.h"
-#include "ui/palette.h"
 
 #include <algorithm>
 #include <cctype>
@@ -27,10 +26,21 @@ struct Span {
   float h;
 };
 
+bool shown(const Node* node) {
+  for (; node; node = node->parent()) {
+    if (!node->visible()) {
+      return false;
+    }
+  }
+  return true;
+}
+
 } // namespace
 
 void ReaderSelection::collect(Node& root) {
   m_entries.clear();
+  m_matches.clear();
+  m_match.reset();
   m_anchor = m_focus = {};
   m_active = false;
   m_clicks = 0;
@@ -65,6 +75,8 @@ void ReaderSelection::collect(Node& root) {
 
 void ReaderSelection::reset() {
   m_entries.clear();
+  m_matches.clear();
+  m_match.reset();
   m_rowJoins.clear();
   m_anchor = m_focus = {};
   m_active = false;
@@ -238,45 +250,162 @@ void ReaderSelection::paint(Renderer& renderer) {
   }
   m_start = start;
   m_end = end;
-  const auto highlight = colorForRole(ColorRole::Primary);
   for (std::size_t i = start.entry; i <= end.entry; ++i) {
     auto& entry = m_entries[i];
     measure(renderer, entry);
-    const auto from = i == start.entry ? start.byte : 0;
-    const auto to = i == end.entry ? end.byte : entry.plain.size();
-    std::vector<Span> spans;
-    for (const auto& box : entry.chars) {
-      if (box.byte < from || box.byte >= to) {
-        continue;
-      }
-      if (!spans.empty() && spans.back().y == box.y) {
-        spans.back().x0 = std::min(spans.back().x0, box.x);
-        spans.back().x1 = std::max(spans.back().x1, box.x + box.width);
-      } else {
-        spans.push_back({box.x, box.x + box.width, box.y, box.height});
-      }
+    fill(renderer, entry, i == start.entry ? start.byte : 0, i == end.entry ? end.byte : entry.plain.size(),
+         ColorRole::Primary, 0.3F, entry.rects);
+  }
+}
+
+void ReaderSelection::fill(Renderer& renderer, Entry& entry, std::size_t from, std::size_t to, ColorRole role,
+                           float opacity, std::vector<RectNode*>& rects) {
+  measure(renderer, entry);
+  std::vector<Span> spans;
+  for (const auto& box : entry.chars) {
+    if (box.byte < from || box.byte >= to) {
+      continue;
     }
-    for (const auto& span : spans) {
-      auto rect = std::make_unique<RectNode>();
-      rect->setStyle(RoundedRectStyle{.fill = highlight, .fillMode = FillMode::Solid, .radius = 2.0F});
-      rect->setOpacity(0.3F);
-      rect->setPosition(std::floor(span.x0), std::floor(span.y));
-      rect->setFrameSize(std::max(2.0F, std::ceil(span.x1) - std::floor(span.x0)), std::ceil(span.h));
-      // First child: under the label's text.
-      entry.rects.push_back(static_cast<RectNode*>(entry.label->insertChildAt(0, std::move(rect))));
+    if (!spans.empty() && spans.back().y == box.y) {
+      spans.back().x0 = std::min(spans.back().x0, box.x);
+      spans.back().x1 = std::max(spans.back().x1, box.x + box.width);
+    } else {
+      spans.push_back({box.x, box.x + box.width, box.y, box.height});
     }
+  }
+  for (const auto& span : spans) {
+    auto rect = std::make_unique<RectNode>();
+    rect->setStyle(RoundedRectStyle{.fill = colorForRole(role), .fillMode = FillMode::Solid, .radius = 2.0F});
+    rect->setOpacity(opacity);
+    rect->setPosition(std::floor(span.x0), std::floor(span.y));
+    rect->setFrameSize(std::max(2.0F, std::ceil(span.x1) - std::floor(span.x0)), std::ceil(span.h));
+    // First child: under the label's text.
+    rects.push_back(static_cast<RectNode*>(entry.label->insertChildAt(0, std::move(rect))));
   }
 }
 
 void ReaderSelection::relayout(Renderer& renderer) {
-  if (empty()) {
-    return;
-  }
-  const bool moved = std::ranges::any_of(m_entries, [](const Entry& entry) {
-    return !entry.rects.empty() && (entry.width != entry.label->width() || entry.key != entry.label->text());
+  const auto moved = [](const Entry& entry) {
+    return entry.width != entry.label->width() || entry.key != entry.label->text();
+  };
+  const bool selection = !empty() && std::ranges::any_of(m_entries, [&](const Entry& entry) {
+    return !entry.rects.empty() && moved(entry);
   });
-  if (moved) {
+  const bool matches = std::ranges::any_of(m_entries, [&](const Entry& entry) {
+    return !entry.marks.empty() && moved(entry);
+  });
+  if (selection) {
     paint(renderer);
+  }
+  if (matches) {
+    paintMatches(renderer);
+  }
+}
+
+std::size_t ReaderSelection::find(Renderer& renderer, const Matcher& matcher) {
+  clearMatches();
+  for (std::size_t first = 0; first < m_entries.size();) {
+    // One text for the words that flow together; each piece remembers its label.
+    struct Piece {
+      std::size_t at;
+      std::size_t entry;
+      std::size_t skipped;
+    };
+    std::vector<Piece> pieces;
+    std::string text;
+    const auto* flow = m_entries[first].flow;
+    auto next = first;
+    do {
+      auto& entry = m_entries[next];
+      if (shown(entry.label)) { // not a block that is being edited in place
+        measure(renderer, entry);
+        // As in text(): a word after a link may bring a second space.
+        const std::size_t skipped = text.ends_with(' ') && entry.plain.starts_with(' ') ? 1 : 0;
+        pieces.push_back({text.size(), next, skipped});
+        text.append(entry.plain, skipped);
+      }
+      ++next;
+    } while (flow && next < m_entries.size() && m_entries[next].flow == flow);
+    first = next;
+    if (text.empty()) {
+      continue;
+    }
+    const auto place = [&](std::size_t byte) {
+      const auto after = std::ranges::upper_bound(pieces, byte, {}, &Piece::at);
+      const auto& piece = *std::prev(after);
+      return Point{piece.entry, byte - piece.at + piece.skipped};
+    };
+    for (const auto& [start, end] : matcher(text)) {
+      if (end > start) {
+        auto last = place(end - 1);
+        ++last.byte; // past its last byte, in the label that holds it
+        m_matches.emplace_back(place(start), last);
+      }
+    }
+  }
+  paintMatches(renderer);
+  return m_matches.size();
+}
+
+std::pair<float, float> ReaderSelection::matchPlace(Renderer& renderer, std::size_t index) {
+  const auto start = m_matches[index].first;
+  auto& entry = m_entries[start.entry];
+  measure(renderer, entry);
+  float x = 0.0F;
+  float y = 0.0F;
+  Node::absolutePosition(entry.label, x, y);
+  for (const auto& box : entry.chars) {
+    if (box.byte >= start.byte) {
+      return {y + box.y, y + box.y + box.height};
+    }
+  }
+  return {y, y + entry.label->height()};
+}
+
+std::size_t ReaderSelection::matchFrom(Renderer& renderer, float sceneY) {
+  for (std::size_t i = 0; i < m_matches.size(); ++i) {
+    if (matchPlace(renderer, i).first >= sceneY) {
+      return i;
+    }
+  }
+  return 0;
+}
+
+std::pair<float, float> ReaderSelection::showMatch(Renderer& renderer, std::size_t index) {
+  if (index >= m_matches.size()) {
+    return {};
+  }
+  m_match = index;
+  paintMatches(renderer);
+  return matchPlace(renderer, index);
+}
+
+void ReaderSelection::clearMatches() {
+  unpaintMatches();
+  m_matches.clear();
+  m_match.reset();
+}
+
+void ReaderSelection::unpaintMatches() {
+  for (auto& entry : m_entries) {
+    for (auto* rect : entry.marks) {
+      entry.label->removeChild(rect);
+    }
+    entry.marks.clear();
+  }
+}
+
+void ReaderSelection::paintMatches(Renderer& renderer) {
+  unpaintMatches();
+  for (std::size_t m = 0; m < m_matches.size(); ++m) {
+    const auto& [start, end] = m_matches[m];
+    const bool current = m_match == m;
+    for (std::size_t i = start.entry; i <= end.entry; ++i) {
+      auto& entry = m_entries[i];
+      measure(renderer, entry);
+      fill(renderer, entry, i == start.entry ? start.byte : 0, i == end.entry ? end.byte : entry.plain.size(),
+           current ? ColorRole::Primary : ColorRole::Tertiary, current ? 0.55F : 0.3F, entry.marks);
+    }
   }
 }
 

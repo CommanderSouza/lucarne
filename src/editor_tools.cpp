@@ -5,6 +5,7 @@
 #include "core/deferred_call.h"
 #include "core/input/key_modifiers.h"
 #include "core/input/key_symbols.h"
+#include "table_view.h"
 #include "text_tools.h"
 #include "ui/builders.h"
 #include "ui/controls/input.h"
@@ -19,6 +20,16 @@
 
 namespace lucarne {
 namespace {
+// Selects [start, end) and scrolls to it: selectRange alone leaves the view where it is, a step of
+// the caret brings it into view.
+void showRange(Input& input, std::size_t start, std::size_t end) {
+  auto last = end;
+  while (last > start && (static_cast<unsigned char>(input.value()[--last]) & 0xC0U) == 0x80U) {
+  }
+  input.selectRange(start, last);
+  input.moveCaretRight(true);
+}
+
 constexpr float choiceWidth = 144.0F;
 constexpr std::array endings{"\n", "\r\n", "\r"};
 
@@ -426,22 +437,31 @@ float Editor::layoutSearch(float width, float top) {
 }
 
 void Editor::setSearch(bool show, bool replace) {
+  if (show && replace && reading()) {
+    setReading(false); // the reading view shows rendered text, which has nothing to replace
+  }
   m_replacing = show && replace;
   m_searchBar->setVisible(show);
   m_replaceRow->setVisible(m_replacing);
   if (show) {
-    const auto start = std::min(m_editor->cursorOffset(), m_editor->anchorOffset());
-    const auto length = std::max(m_editor->cursorOffset(), m_editor->anchorOffset()) - start;
-    if (length && length <= 160 && !m_editor->composing()) {
-      const auto selection = tab().state.document.text.substr(start, length);
-      if (selection.find_first_of("\r\n") == std::string::npos) {
-        m_query->setValue(selection);
-      }
+    // Selected words are what to look for.
+    std::string selection;
+    if (m_reader->visible()) {
+      selection = m_selection.text(m_surface.renderTarget().renderer());
+    } else if (!reading() && !m_editor->composing()) {
+      const auto start = std::min(m_editor->cursorOffset(), m_editor->anchorOffset());
+      const auto length = std::max(m_editor->cursorOffset(), m_editor->anchorOffset()) - start;
+      selection = tab().state.document.text.substr(start, length);
+    }
+    if (!selection.empty() && selection.size() <= 160 && selection.find_first_of("\r\n") == std::string::npos) {
+      m_query->setValue(selection);
     }
     m_dispatcher.setFocus(m_query->inputArea());
     m_query->selectAll();
     updateSearch();
   } else {
+    m_selection.clearMatches();
+    m_dispatcher.setFocus(nullptr);
     focusEditor();
   }
   m_surface.requestLayout();
@@ -451,47 +471,88 @@ void Editor::updateSearch(bool select) {
   if (!m_searchBar->visible()) {
     return;
   }
-  const auto previous = m_match;
-  m_matches = findMatches(tab().state.document.text, m_query->value(), m_matchCase);
-  m_match.reset();
-  if (select && !m_matches.empty()) {
-    const auto offset = std::min(m_editor->anchorOffset(), m_editor->cursorOffset());
-    const auto match = std::ranges::lower_bound(m_matches, offset, {}, &Match::first);
-    m_match = match == m_matches.end() ? 0 : match - m_matches.begin();
-    m_editor->selectRange(m_matches[*m_match].first, m_matches[*m_match].second);
-  } else if (previous && *previous < m_matches.size()) {
-    const auto [start, end] = m_matches[*previous];
-    if (start == m_editor->anchorOffset() && end == m_editor->cursorOffset()) {
+  if (m_searchPending && m_reader->visible()) {
+    m_searchSelect = m_searchSelect || select; // once the rebuilt view is laid out
+    return;
+  }
+  const auto matcher = [this](std::string_view text) { return findMatches(text, m_query->value(), m_matchCase); };
+  const auto previous = std::exchange(m_match, std::nullopt);
+  m_matches.clear();
+  m_matchRows.clear();
+  if (!reading()) {
+    m_matches = matcher(tab().state.document.text);
+    m_matchTotal = m_matches.size();
+    if (previous && *previous < m_matchTotal
+        && m_matches[*previous] == Match{m_editor->anchorOffset(), m_editor->cursorOffset()}) {
       m_match = previous;
     }
+  } else if (m_table->visible()) {
+    m_matchRows = m_table->findRows([&](std::string_view cell) { return !matcher(cell).empty(); });
+    m_matchTotal = m_matchRows.size();
+    if (previous && *previous < m_matchTotal && m_matchRows[*previous] == m_table->selected()) {
+      m_match = previous;
+    }
+  } else {
+    auto& renderer = m_surface.renderTarget().renderer();
+    // Typing more of a word stays on the match it was at.
+    m_matchFrom = previous ? m_selection.showMatch(renderer, *previous).first : 0.0F;
+    m_matchTotal = m_selection.find(renderer, matcher);
   }
-  m_caseButton->setVariant(m_matchCase ? ButtonVariant::Primary : ButtonVariant::Ghost);
-  m_matchCount->setText(m_query->value().empty() ? "" : m_match ? std::format("{} / {}", *m_match + 1, m_matches.size())
-                                                               : std::format("{}", m_matches.size()));
-  m_replaceOne->setEnabled(m_match.has_value());
-  m_replaceAll->setEnabled(!m_matches.empty());
-  m_surface.requestLayout();
+  if (select && m_matchTotal > 0) {
+    m_match.reset();
+    findNext(0);
+  } else {
+    showMatchCount();
+  }
 }
 
 void Editor::findNext(int delta) {
-  if (m_matches.empty()) {
+  if (!m_searchBar->visible() || m_matchTotal == 0) {
     return;
   }
-  if (!m_match) {
-    const auto offset = m_editor->cursorOffset();
-    const auto after = std::ranges::lower_bound(m_matches, offset, {}, &Match::first);
-    if (delta < 0) {
-      m_match = after == m_matches.begin() ? m_matches.size() - 1 : after - m_matches.begin() - 1;
-    } else {
-      m_match = after == m_matches.end() ? 0 : after - m_matches.begin();
-    }
+  const auto count = static_cast<std::ptrdiff_t>(m_matchTotal);
+  if (m_match) {
+    m_match = static_cast<std::size_t>((static_cast<std::ptrdiff_t>(*m_match) + delta + count) % count);
   } else {
-    const auto count = static_cast<int>(m_matches.size());
-    m_match = (static_cast<int>(*m_match) + delta + count) % count;
+    // From where the reader is: the caret, the selected row or the top of the page.
+    std::ptrdiff_t at = 0;
+    if (!reading()) {
+      const auto caret = std::min(m_editor->anchorOffset(), m_editor->cursorOffset());
+      at = std::ranges::lower_bound(m_matches, caret, {}, &Match::first) - m_matches.begin();
+    } else if (m_table->visible()) {
+      at = std::ranges::lower_bound(m_matchRows, m_table->selected().value_or(0)) - m_matchRows.begin();
+    } else {
+      float x = 0.0F;
+      float y = 0.0F;
+      Node::absolutePosition(m_reader, x, y);
+      at = static_cast<std::ptrdiff_t>(m_selection.matchFrom(m_surface.renderTarget().renderer(), std::max(y, m_matchFrom)));
+    }
+    m_match = static_cast<std::size_t>((at + (delta < 0 ? -1 : 0) + count) % count);
   }
-  const auto [start, end] = m_matches[*m_match];
-  m_editor->selectRange(start, end);
-  updateSearch(false);
+  if (!reading()) {
+    const auto [start, end] = m_matches[*m_match];
+    showRange(*m_editor, start, end);
+  } else if (m_table->visible()) {
+    m_table->select(m_matchRows[*m_match]);
+  } else {
+    const auto [top, bottom] = m_selection.showMatch(m_surface.renderTarget().renderer(), *m_match);
+    float x = 0.0F;
+    float y = 0.0F;
+    Node::absolutePosition(m_reader, x, y);
+    if (top < y + Style::spaceMd || bottom > y + m_reader->height() - Style::spaceMd) {
+      m_reader->setScrollOffset(std::max(0.0F, m_reader->scrollOffset() + top - y - m_reader->height() / 3));
+    }
+  }
+  showMatchCount();
+}
+
+void Editor::showMatchCount() {
+  m_caseButton->setVariant(m_matchCase ? ButtonVariant::Primary : ButtonVariant::Ghost);
+  m_matchCount->setText(m_query->value().empty() ? "" : m_match ? std::format("{} / {}", *m_match + 1, m_matchTotal)
+                                                               : std::format("{}", m_matchTotal));
+  m_replaceOne->setEnabled(!reading() && m_match.has_value());
+  m_replaceAll->setEnabled(!m_matches.empty());
+  m_surface.requestLayout();
 }
 
 void Editor::replaceMatches(bool all) {
