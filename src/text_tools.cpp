@@ -87,9 +87,18 @@ std::vector<Match> findMatches(std::string_view text, std::string_view phrase, b
   if (phrase.empty() || text.empty()) {
     return matches;
   }
-  const std::unique_ptr<char, decltype(&g_free)> escaped(g_regex_escape_string(phrase.data(), phrase.size()), g_free);
-  // Optimized (JIT) patterns step from match to match quickly; a plain one slows down with thousands of matches.
-  const auto pattern = regex(escaped.get(), matchCase ? G_REGEX_OPTIMIZE : static_cast<GRegexCompileFlags>(G_REGEX_OPTIMIZE | G_REGEX_CASELESS));
+  // Kept from call to call: a table or a reading view asks for each cell and paragraph, and compiling
+  // the pattern costs far more than matching one of them.
+  static Regex pattern = regex("", GRegexCompileFlags{});
+  static std::string compiled;
+  static bool compiledCase = false;
+  if (compiled != phrase || compiledCase != matchCase) {
+    const std::unique_ptr<char, decltype(&g_free)> escaped(g_regex_escape_string(phrase.data(), phrase.size()), g_free);
+    // Optimized (JIT) patterns step from match to match quickly; a plain one slows down with thousands of matches.
+    pattern = regex(escaped.get(), matchCase ? G_REGEX_OPTIMIZE : static_cast<GRegexCompileFlags>(G_REGEX_OPTIMIZE | G_REGEX_CASELESS));
+    compiled = phrase;
+    compiledCase = matchCase;
+  }
   GMatchInfo* match = nullptr;
   if (pattern && g_regex_match_full(pattern.get(), text.data(), text.size(), 0, GRegexMatchFlags{}, &match, nullptr)) {
     do {
